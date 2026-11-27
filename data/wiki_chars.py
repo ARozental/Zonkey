@@ -60,8 +60,14 @@ def collate_char(batch):
 
 
 class WikipediaCharsDataset(Dataset):
-    def __init__(self, max_examples: int | None = None):
+    def __init__(self, max_examples: int | None = None, max_doc_length: int | None = None):
         self.wiki_dataset = load_wikipedia(max_examples=max_examples)
+        # Read HERE, in the process that builds the loader, and carried to the workers with the
+        # dataset. A worker started by forkserver or spawn (the default from Python 3.14) imports
+        # the default Config: scripts/train.py applies the parameter file only in the main
+        # process. Reading Config in __getitem__ cut every document at the default 1,024
+        # characters whatever the run configured (found 2026-11-27).
+        self.max_doc_length = int(max_doc_length or Config.MAX_DOC_LENGTHS[0])
 
     def __len__(self):
         return len(self.wiki_dataset)
@@ -69,16 +75,17 @@ class WikipediaCharsDataset(Dataset):
     def __getitem__(self, idx: int):
         article = self.wiki_dataset[idx]
         text = article["text"]
-        
+
         tokens = text_to_ids(text)
-        
-        if len(tokens) == Config.MAX_DOC_LENGTHS[0] - 1:
+
+        n = self.max_doc_length
+        if len(tokens) == n - 1:
             tokens.append(1)
-        elif len(tokens) < Config.MAX_DOC_LENGTHS[0]:
-            padding = [1] + [0] * (Config.MAX_DOC_LENGTHS[0] - len(tokens) - 1)
+        elif len(tokens) < n:
+            padding = [1] + [0] * (n - len(tokens) - 1)
             tokens.extend(padding)
-        elif len(tokens) > Config.MAX_DOC_LENGTHS[0]:
-            tokens = tokens[:Config.MAX_DOC_LENGTHS[0]]
+        elif len(tokens) > n:
+            tokens = tokens[:n]
 
         return {"tokens": torch.tensor(tokens, dtype=torch.long),
                 "prefix_hash": torch.tensor(prefix_hash(tokens), dtype=torch.long)}
@@ -87,9 +94,11 @@ def create_dataloader(
     batch_size: int = 3,
     max_examples: int | None = None,
     num_workers: int = 0,
-    shuffle: bool = True
+    shuffle: bool = True,
+    max_doc_length: int | None = None,
 ) -> torch.utils.data.DataLoader:
-    dataset = WikipediaCharsDataset(max_examples=max_examples)
+    dataset = WikipediaCharsDataset(max_examples=max_examples, max_doc_length=max_doc_length)
+    print(f"Data: documents are cut at {dataset.max_doc_length} characters, {batch_size} per batch, {num_workers} workers")
 
     collate_fn = partial(collate_char)
 

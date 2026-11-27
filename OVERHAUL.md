@@ -37,9 +37,146 @@ Three levels:
   lower ones (level 2's losses do not reach level 0). A middle level compresses its windows a second
   time from a detached copy of its input for the level above (one more compressor pass and one
   more splitter-classifier pass there; nothing extra at level 0 or the top level). The values and
-  the gradients into levels 1 and 2 are unchanged (tests/test_overhaul.py). In the first 3-level
-  run from scratch (all losses reaching every level) level 1 never learned to decode words: child
-  word accuracy ~0 through 45k steps, against 0.71 at 3k steps for the same 2-level setup.
+  the gradients into levels 1 and 2 are unchanged (tests/test_overhaul.py). It was added because
+  in the first 3-level run from scratch (all losses reaching every level, Muon 0.005 / Adam 2e-4)
+  level 1's child word accuracy stayed near 0 through 45k steps. That evidence does not hold up,
+  and the switch is NOT what the run that trained used:
+  - the run that trained (`overhaul_l3_scratch.json`, run 20261020-220300) has it **off**; what it
+    changed against the first run is the LR (Muon 0.002 / Adam 1e-4, exponential decay);
+  - that run was also near 0 at that point (0.02 at 12.5k, 0.05 at 50k) and only then took off
+    (0.25 at 100k, 0.56 at 200k, 0.79 at 475k), so 45k steps do not show a failure;
+  - the 2-level reference of 0.71 at 3k steps is an artifact of the first steps (1.0 at 2k, when
+    the units are still trivial); the same run read 0.22 at 25k, 0.20 at 50k and 0.30 at 100k.
+  One-level gradients at the working LR have not been run.
+- Fixes after the audit of the 475k checkpoint (2026-11-26; tests/test_fixes_l3.py):
+  - `DIRTY_SELF_COND_PROB` (default 0.5): in the merged generative pass the self-condition is
+    drawn independently of whether a state is centered on the true code or on the estimate. With
+    the old coupling (None) the token told the model that its state held no evidence, and the
+    re-noising sampler's noise was ignored whenever it was self-conditioned.
+  - `IDENTIFIABILITY_POOL` (default [384, 64, 64]): the gate is scored against a fixed number of
+    codes instead of the whole batch (at 38 x 2048 characters the mean gate was 0.04-0.08).
+  - `SHARE_TOTAL_FLOOR` (one number or one per level, default [0, 0.01, 0.01]): a token no
+    window believes in is owned by no window. Without it the last windows of a document cut at
+    the buffer end get full share of the text behind their boundary (no window may start in the
+    last window length of the buffer). **At level 0 this floor was a mistake** (found
+    2026-11-27): that text carried about 1% of level 0's loss weight and was what taught the
+    decoding module to spell the text behind its unit. With the floor at 0.01 the weight fell to
+    0.02%, and 5k steps later the spelling was gone (characters 1/3/6 behind the unit right in
+    95/94/90% of windows at 475k, 57/13/7% at 490k; existence estimate right behind the unit
+    0.043 -> 0.007). `overhaul_l3_fixes.json` is the config as run, with the floor;
+    `overhaul_l3_fixes_tail.json` has it off at level 0 and is the one to use. At levels 1-2 the
+    buffer never fills in training (see the note on document length below), so the floor does
+    nothing there today.
+  - `SOFT_BOUNDARY_SHARE` (per level, default off): the part of a window's existence that
+    survives one boundary when the ownership shares are computed, i.e. a designed version of the
+    accident above (every window trained on the next unit with weight s, shares still sum to
+    one). Tried at s = 0.035 from 475k for 320 steps: the decoding module's existence estimate
+    behind the unit rose from 0.044 to 0.35 and level 1's child word accuracy fell from 0.86 to
+    0.45, so it is off. The old rule puts about 1% there and the estimate sits at 0.035-0.045.
+    Smaller values, 1,000 steps each from the 485k checkpoint of the run without the level-0
+    floor, same batches as the control (the run itself resumed from that checkpoint); median
+    estimate behind the unit per 200-step bin from +100, then level 1's child word accuracy:
+      s = 0      (weight behind the unit 0.98%): 0.033 0.037 0.035 0.032 0.039 | 0.84 0.83 0.82 0.83 0.82
+      s = 0.001  (1.37%):                        0.039 0.042 0.045 0.054 0.032 | 0.83 0.84 0.82 0.80 0.82
+      s = 0.003  (1.65%):                        0.049 0.122 0.044 0.186 0.125 | 0.84 0.77 0.82 0.66 0.76
+    The spelling behind the unit is the same in all three. So the estimate is steered by the
+    weight behind the unit, but the range is narrow: 1.4% gives about 0.043 on average, 1.65%
+    already swings up to 0.19 and takes level 1's child words with it. 1,000 steps do not show
+    whether s = 0.001 stays quiet over a long run. The weight is not linear in s (0.37, 0.67,
+    1.2 and 3.0 points for s = 0.001, 0.003, 0.008, 0.035).
+  - Logged at level 0 (clean pass): `metric_tail_share` (loss weight behind the unit),
+    `metric_tail_existence` / `_median` (the decoding module's estimate at the first position
+    behind the unit), `metric_tail_label` (the Splitter's value there),
+    `metric_tail_char_acc_1/3/6` (characters behind the unit spelled right).
+  - **Document length on the PC was 1,024, not the configured 2,048** (found 2026-11-27, fixed
+    the same day): with Python 3.14 the DataLoader workers start by forkserver and import the
+    default config, because `scripts/train.py` applies the parameter file only in the main
+    process. Every three-level run up to step 485k (and the arms of 2026-11-27 up to 487.5k)
+    trained on 1,024-character documents. Fix: the dataset reads the length where the loader is
+    built and carries it to the workers (`data/wiki_chars.py`); the model prints a warning when
+    a batch is not as wide as `MAX_DOC_LENGTHS[0]`; `tests/test_doc_length_workers.py` reproduces
+    the bug with spawned workers. CPU checks with `num_workers=0` always saw 2,048 characters,
+    which is why they did not reproduce the training numbers.
+    Consequences of the fix, measured on the 485k weights with the same config: (1) level-0
+    windows per batch rise from about 5,900 to the cap of 8,160 (38 documents, caps for 30 full
+    ones); GPU memory 19 -> 27-29 GB of 32.6 (worst case 28 GB allocated before optimizer
+    state), 1.84 -> 2.67 s/step, the same characters per second. (2) The loss weight behind the
+    unit falls from 0.96% to 0.011%: at 2,048 characters the per-document cap of 272 windows
+    cuts before the buffer end, so the accident that taught the spelling behind the unit is
+    gone. A designed share s would put exactly s there (0.001 -> 0.10%, 0.003 -> 0.30%,
+    0.008 -> 0.80%). Decision (2026-11-27): the bug fix comes first, no designed
+    share for now, watch what happens to the spelling and the existence estimate.
+  - `EXISTENCE_MIN` (default None = `EPS` = 1e-7, the value of every run including
+    `20261020-220300` and of the run in progress): the smallest existence a position can have
+    (label, estimate, attention weight; `bos_probs_to_inferred_real_position`). Its own setting
+    because `EPS` is also the optimizers' epsilon. It does not enter the ownership shares, which
+    have their own clamp of 1e-4 per boundary (`SOFT_BOUNDARY_SHARE`). Set to 1e-6 in one run
+    only (2026-11-27 08:33 to 10:00, below); it changed nothing measurable and is off again.
+  - `configs/overhaul_l3_len2048_path.json`: `overhaul_l3_fixes_tail.json` + the DDMM path term
+    (0.15 at every level) + `EXISTENCE_MIN` 1e-6; with the loader fix this was the first run on
+    2,048-character documents (from the 485k checkpoint, 2026-11-27 08:33 to 10:00, 1,900
+    steps). With 0.02% of the loss weight behind the unit, the decoding module's existence
+    estimate there fell from 0.027 to 0.007 within 500 steps and the characters 1/3/6 behind the
+    unit from 0.94/0.95/0.89 to 0.89/0.90/0.79 by +1,900: the estimate and the spelling behind
+    the unit follow that weight and nothing else.
+  - `MISSED_BOUNDARY` (per level, default off): the decoding module is trained as if every
+    boundary were missed with probability s. A window survives a position of boundary
+    probability p with probability 1 - (1 - s) p instead of 1 - p, so its existence is 1 on its
+    unit, at least s behind one boundary, at least s^2 behind two. This existence builds the
+    ownership shares (every character's shares still sum to one, so the text behind the unit
+    carries s of the loss weight) and the existence label of the decoding module (s instead of
+    about 1e-5 behind the unit). The Splitter's own probabilities, the sampling of window
+    starts and the existence the Compressor reads with are unchanged. Measured on the 485k
+    weights at 2,048 characters with s = 0.01: weight behind the unit 1.000%, label there
+    0.01005. `configs/overhaul_l3_missed_boundary.json` = fixes_tail + path term + s = 0.01 at
+    level 0 (`EXISTENCE_MIN` off again); run from the 485k checkpoint since 2026-11-27 10:00
+    (TensorBoard `20261127-100049`). s is how robust a unit must be to a missed cut.
+    Result of that run (s = 0.01 at level 0 only, level-0 existence weight 0.05, 1,585 steps):
+    the spelling behind the unit held (0.955/0.954/0.896) and the weight there was 1.01%, but
+    the decoding module's existence estimate behind the unit swung between 0.07 and 0.23 with
+    a period of about 400 steps, and level 1's child word accuracy between 0.64 and 0.80 with
+    it. Generation keeps a position when that estimate is above 0.1 (`existance_cutoff`), so
+    at 0.2 decoded units run on. The designed 1% sits entirely on the unit right behind the
+    boundary; the old accidental 1% was spread over about 20 characters, so the two are not
+    the same dose for the estimate. An existence weight of 0.05 cannot hold the estimate at
+    its label against that.
+  - **One rule per level** (`configs/overhaul_l3_uniform.json`, run from the ORIGINAL 475k
+    checkpoint since 2026-11-27 11:14, TensorBoard `20261127-111436`). The settings that
+    differed between levels only because each had been patched where something looked broken
+    are now the same everywhere:
+      - `EXISTS_WEIGHT` [0.5, 0.5, 0.5] (was [0.05, 0.5, 0.05]): the weight has one job, to
+        keep the estimate equal to its label. At level 1 the existence error fell from 0.31
+        to 0.005 at 0.5 (with the head reading the draft); levels 0 and 2 stood at 0.16 and
+        0.057 with 0.05.
+      - `BOUNDARY_HEAD_READS_DRAFT` all true (was level 1 only).
+      - `MISSED_BOUNDARY` 0.01 at all levels. It stays out of the Splitter's own probability
+        on purpose: that probability also drives the sampling of window starts, the too-long
+        and too-short penalties, the rate target and the Compressor's reading.
+      - `SHARE_TOTAL_FLOOR` 0.5 at all levels (was [0, 0.01, 0.01]). A floor of 0.01 equals
+        what s = 0.01 lets through, so the tokens behind the last window start of a full
+        buffer would get full weight again, and with 2,048 characters the buffers of levels
+        1-2 do fill. Any floor well above s works; 0.5 reads "a token counts in full when the
+        windows covering it believe in it by at least one half in total".
+      - `COMPRESSION_PENALTY` [0.01, 0.01, 0.01] (was 0.1 at level 2): the larger penalty did
+        not move level 2's boundary rate in 17k steps (0.320 -> 0.317).
+      - `TARGET_BOS_PROB` [0.148, 0.148, 0.2] and `MIN_SEGMENT_LENGTH` [4, 4, 8] written out
+        (same behaviour as the nulls: 4/27 and 4 tokens by default). Level 2 keeps its own
+        numbers because a level-1 code is read there as 4 tokens, so its window of 32 tokens
+        holds 8 children: the default rate would ask for a boundary every 2 children, and 8
+        tokens are 2 children. The rate target hardly acts anyway: the rates have been
+        0.146 / 0.125 / 0.32 since step 300k.
+    Left per level because the levels really differ: widths, heads, window and buffer sizes,
+    `BETA`, `NUM_FAKE_NEGATIVES`, `INTERFACE_CONSISTENCY_WEIGHT`, `IDENTIFIABILITY_POOL`
+    ([384, 64, 64], the batch sizes of `single_gpu_config.json`, where the gate was tuned).
+    Smoke test on the 475k checkpoint, one batch: total loss per level 1.82/1.82, 2.06/2.01,
+    3.42/3.50 (s at level 0 only / this config). New and untested when started: the 0.5
+    weight and the draft-reading head at levels 0 and 2, and s at levels 1 and 2. With the
+    estimate tied to its label, the level-0 estimate behind the unit should sit near s.
+  - `BOUNDARY_HEAD_READS_DRAFT` (per level, default off): the boundary head reads output + draft.
+    At level 1 the output cannot say where the unit ends and the draft can; the head stayed at a
+    constant hazard for the whole run. On for level 1 in `overhaul_l3_fixes.json`.
+  - `SAMPLE_SELF_COND` (per level) and `generate(use_self_cond=...)`: sampling without the
+    self-condition; the sample prints now show both.
 
 ## Runs
 
@@ -55,10 +192,19 @@ caps 272 / 44 / 12), batch 38. `MAX_SEQUENCES_PER_BATCH` [8160, 1320, 360] is th
 worst case 24.9 GB from `--calibrate`, ~28.5 GB on nvidia-smi with optimizer and EMA (measured
 before `ONE_LEVEL_GRADIENTS`, whose second level-1 compressor pass adds an estimated 0.6-0.8 GB). An average
 batch fills ~78% of it; only a batch ~3 sigma above average overflows, and then its last documents
-skip that step. The LR starts at 1/3 of the other configs' (Muon 0.00167, Adam 6.7e-5) and decays
+skip that step. The LR starts at 0.4 of the other configs' (Muon 0.002, Adam 1e-4) and decays
 exponentially to 0.1x over the whole 4 epochs (640k steps):
 
     python scripts/train.py --param_file configs/overhaul_l3_scratch.json
+
+That file pins the behavior the run had up to step 475k. To continue it with the fixes above
+(same weights, optimizer and schedule; no new parameters), `overhaul_l3_fixes.json` differs in:
+`DIRTY_SELF_COND_PROB` 0.5, `IDENTIFIABILITY_POOL` [384, 64, 64], `SHARE_TOTAL_FLOOR` 0.01
+(a mistake at level 0, see above; `overhaul_l3_fixes_tail.json` has [0, 0.01, 0.01]),
+`BOUNDARY_HEAD_READS_DRAFT` [false, true, false], `EXISTS_WEIGHT` [0.05, 0.5, 0.05] and
+`COMPRESSION_PENALTY` [0.01, 0.01, 0.1] (level 2's rate was 0.32 against its target of 0.2):
+
+    python scripts/train.py --param_file configs/overhaul_l3_fixes.json --resume <step-475000 checkpoint>
 
 Start a new architecture from the 2.09M checkpoint (its EMA weights, matched by name):
 

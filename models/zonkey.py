@@ -575,6 +575,13 @@ class PlZonkey(pl.LightningModule):
                         self.model.generate_sequence_from_level_N(
                             level, num_diffusion_steps=None, noise_level=1.0,
                             existance_cutoff=0.1, lower_t=0.0)
+                        if Config.USE_SELF_COND:
+                            # The same sampler with the null self-condition at every step: the
+                            # gap to the line above shows what self-conditioning does to samples.
+                            print(f"random seq from level {level} (no self-cond): ")
+                            self.model.generate_sequence_from_level_N(
+                                level, num_diffusion_steps=None, noise_level=1.0,
+                                existance_cutoff=0.1, lower_t=0.0, use_self_cond=False)
 
 
                     # Clean up generation artifacts to free GPU memory
@@ -776,7 +783,7 @@ class Zonkey(nn.Module):
     def generate_sequence_from_level_N(
         self, N, num_diffusion_steps=0, fixed_compressed_vectors=None,
         noise_level=0.0, existance_cutoff=0.1, lower_diffusion_steps=0,
-        lower_t=None, print_children=False,
+        lower_t=None, print_children=False, use_self_cond=None,
     ):
         #get initial sequence, 
         initial_seq, existence_mask, is_real_inferred_final =  self.layers[N].generate(
@@ -784,7 +791,8 @@ class Zonkey(nn.Module):
             num_diffusion_steps=num_diffusion_steps,
             fixed_compressed_vectors=fixed_compressed_vectors,
             noise_level=torch.tensor(noise_level, dtype=torch.float32, device=Config.DEVICE),
-            existance_cutoff=existance_cutoff)
+            existance_cutoff=existance_cutoff,
+            use_self_cond=use_self_cond)
         if self.layers[N].k > 1:
             doc = self.assemble(N, initial_seq, existence_mask, is_real_inferred_final).squeeze(0)
         else:
@@ -829,6 +837,13 @@ class Zonkey(nn.Module):
 
     def forward(self, batch):
         texts = batch["full_texts"]
+        # The batch must be as wide as the configured document length. Until 2026-11-27 the
+        # loader's worker processes cut documents at the DEFAULT length (data/wiki_chars.py),
+        # and every three-level run trained on 1,024 characters with 2,048 configured.
+        if texts.shape[1] != int(Config.MAX_DOC_LENGTHS[0]) and not getattr(self, "_warned_doc_length", False):
+            self._warned_doc_length = True
+            print(f"WARNING: batch holds {texts.shape[1]} characters per document, "
+                  f"Config.MAX_DOC_LENGTHS[0] is {Config.MAX_DOC_LENGTHS[0]}")
         token_embeddings = self.token_embedding_layer(texts)
         is_real_position = (texts != 0)
         leveled_compressed = []

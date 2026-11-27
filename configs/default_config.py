@@ -169,6 +169,35 @@ class Config:
     # codes (identical owned content counts as the same source). Unidentifiable inputs
     # can only teach the average output ("eeee"), so they get no reconstruction weight.
     IDENTIFIABILITY_GATE = True
+    # The gate is scored against the estimate's own code and POOL - 1 codes drawn from the
+    # batch, per level (None or 0: the whole batch, which makes the gate shrink with the batch
+    # size: 0.04-0.08 at 38 x 2048 characters). 384 / 64 are the numbers of level-0 / top-level
+    # windows per batch of the run the gate was tuned on.
+    IDENTIFIABILITY_POOL = [384, 64, 64]
+    # Ownership shares: a token whose total existence over the windows of its document is
+    # below this is owned by no window (segment_splitter). One number or one per level. 0 is the
+    # old normalization, which gives the last windows of a document cut at the buffer end the
+    # tokens behind their boundary. At level 0 that is what teaches the decoding module to spell
+    # the text behind its unit (about 1% of the loss weight; with a floor there it stopped within
+    # 5k steps), so the floor is off at level 0.
+    SHARE_TOTAL_FLOOR = [0, 0.01, 0.01]
+    # One number or one per level (None = 1e-4, the old clamp): the part of a window's existence
+    # that survives one certain boundary when the ownership shares are computed, i.e. the loss
+    # weight with which every window is trained on the unit behind its own (segment_splitter).
+    SOFT_BOUNDARY_SHARE = None
+    # One number or one per level (None/0 = off): train the decoding module as if every boundary
+    # were missed with probability s. Its existence label and the ownership shares are built from
+    # e_j = prod_{i<=j} (1 - (1 - s) p_i): 1 on the unit, s behind one certain boundary, s^2 behind
+    # two. So the text behind the unit carries s of the loss weight (every character's shares still
+    # sum to one) and the label there is s instead of about 1e-5. The Compressor reads the
+    # Splitter's own existence. Replaces SOFT_BOUNDARY_SHARE (share only) where set.
+    MISSED_BOUNDARY = None
+    # The smallest existence a position can have: label, estimate and attention weight
+    # (bos_probs_to_inferred_real_position). None = EPS (1e-7), as every run so far.
+    EXISTENCE_MIN = None
+    # Per level: the boundary head reads the Denoiser's output plus the draft
+    # (compressed_to_denoised). None/False: the output alone, as old checkpoints were trained.
+    BOUNDARY_HEAD_READS_DRAFT = None
 
     # Draft = one causal pass of the decompressor over [prompt; learned queries],
     # normalized to dim_norm. The old 27-step self-feeding unroll produced a
@@ -244,4 +273,19 @@ class Config:
     FM_PASS = True
     DIRTY_TRUE_CODE_PROB = 0.0
     DIRTY_FLOW_LOSS = False
+    # With DIRTY_TRUE_CODE_PROB > 0: probability that a sample of the merged pass carries the
+    # self-condition, drawn independently of whether it is centered on the true code or on the
+    # model's estimate. None: the old coupling (self-condition exactly on the estimate-centered
+    # samples), under which the token reveals that the state holds no evidence and the model
+    # learns to ignore the state, and the sampler's noise, whenever it is self-conditioned.
+    DIRTY_SELF_COND_PROB = 0.5
+    # DDMM path term (the March-June 2026 objective, back as a switch): this share of the DDMM pass's
+    # reconstruction loss scores the answer against the path from the estimate the state was built
+    # from to the truth: about zero anywhere on the way from the estimate to the truth, maximal for
+    # the estimate again, so it scores the direction of the move. The rest scores the answer against
+    # the truth alone. A number or one per level; 0 = the truth alone. The flow loss, the FM pass and
+    # the sampler are not touched.
+    DDMM_PATH_WEIGHT = 0.0
+    # Sampling: feed each step's estimate to the next step as the self-condition (per level).
+    SAMPLE_SELF_COND = None
 

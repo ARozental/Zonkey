@@ -511,7 +511,14 @@ class ZonkeyLayer(nn.Module):
         denoised = self.denoiser(decompressed, cum_not_eos_expanded)
         denoised = denoised[:, prompt_len:, :]
         denoised = self.norm_tokens(denoised)
-        dbos_probability = self.compute_bos_probability(denoised)
+        # BOUNDARY_HEAD_READS_DRAFT: the head reads the output plus the draft. Above level 0 the
+        # output must equal the child codes to a fraction of a degree, so it has no room to say
+        # where the unit ends; the draft is free and does know (475k, level 1: a linear probe
+        # on the draft finds the unit's end in 98% of windows, on the output in 24%, and the
+        # head on the output stayed at a constant hazard for the whole run). Off: old
+        # checkpoints decode as they were trained.
+        head_in = denoised + vectors if self._level_setting("BOUNDARY_HEAD_READS_DRAFT", False) else denoised
+        dbos_probability = self.compute_bos_probability(head_in)
         is_real_inferred = self.bos_probs_to_inferred_real_position(dbos_probability)
         return denoised, is_real_inferred
 
@@ -862,6 +869,7 @@ class ZonkeyLayer(nn.Module):
         gate_ids: Optional[torch.Tensor] = None,
         extra_negatives: Optional[dict] = None,
         self_cond_keep: Optional[torch.Tensor] = None,
+        path_weight: Optional[float] = None,
         ) -> Tuple[torch.Tensor, Optional[dict], torch.Tensor]:
         # Flow-matching corruption: interpolate the clean compressed vector toward
         # noise along the geodesic by fraction `noise_level` (0 = clean, 1 = noise).
@@ -873,6 +881,9 @@ class ZonkeyLayer(nn.Module):
         # identifiability gate.
         # extra_negatives: clean pass at levels >= 1 only; context guesses and mined neighbours
         # appended to the reconstruction's negatives (see _extra_negative_sims).
+        # previous_denoised + path_weight: DDMM pass only; the decoded estimate the state was built
+        # from, and the share of the reconstruction loss that scores the answer against the path
+        # from that estimate to the truth (losses/reconstruction.py, _token_path_ce).
         noisy_compressed = compressed if skip_add_noise else self.add_noise(compressed, noise_level)
         denoised, is_real_inferred = self.compressed_to_denoised(noisy_compressed, noise_level, self_cond=self_cond,
                                                                  self_cond_keep=self_cond_keep)
@@ -920,9 +931,14 @@ class ZonkeyLayer(nn.Module):
 
         progress = {}
         target_sequence = seq_c.detach() if detach_targets else seq_c
+        path_prev = None
+        if path_weight and previous_denoised is not None and extra_negatives is None:
+            path_prev = previous_denoised.detach()
+        path_w = float(path_weight) if path_prev is not None else None
         if self.level == 0:
             reconstruction_loss, _ = calculate_token_loss(
                 token_ids, denoised, splitter_existence_share, self.previous_layer,
+                previous_denoised=path_prev, path_weight=path_w,
                 noise_level=noise_level, regression_power=Config.REGRESSION_T_POWER,
                 sample_weight=sample_weight, detach_table=detach_targets,
                 metric_out=progress, metric_sample_weight=progress_weight)
@@ -935,6 +951,7 @@ class ZonkeyLayer(nn.Module):
                 is_real_inferred=real_c,
                 target_sequences=target_sequence,
                 splitter_existence_share=share_c,
+                previous_denoised=None if path_prev is None else self.as_children(path_prev), path_weight=path_w,
                 fake_negatives=fake_negatives,
                 noise_level=noise_level, regression_power=Config.REGRESSION_T_POWER,
                 sample_weight=sample_weight,
@@ -954,6 +971,9 @@ class ZonkeyLayer(nn.Module):
             losses["progress_reconstruction_loss"] = progress["value"]
         if identifiable is not None:
             losses["metric_identifiable"] = identifiable.mean().detach()
+        if "path_ce" in progress:
+            losses["metric_path_ce"] = progress["path_ce"]
+            losses["metric_path_t"] = progress["path_t"]
         if clean:
             metric_weights = share_c.detach()
             metric_denom = metric_weights.sum().clamp_min(Config.EPS)
@@ -969,6 +989,29 @@ class ZonkeyLayer(nn.Module):
                     ((predicted_ids == token_ids).to(metric_weights.dtype) * metric_weights).sum()
                     / metric_denom
                 ).detach()
+                # Text behind the unit (diagnostics only, clean decode). u = the first position the
+                # Splitter gives to the next unit (label below 0.5). How much of the loss weight
+                # lies behind u, what the Splitter and the decoding module say at u, and whether
+                # the decoding module still spells the 1st, 3rd and 6th character behind the unit.
+                win, L_ = label_c.shape
+                u = (label_c > 0.5).sum(1)
+                ar = torch.arange(L_, device=label_c.device).unsqueeze(0)
+                rows = torch.arange(win, device=label_c.device)
+                real_tok = token_ids > 1
+                hit = predicted_ids == token_ids
+                behind = (ar >= u.unsqueeze(1)) & real_tok
+                losses["metric_tail_share"] = ((metric_weights * behind).sum() / metric_denom).detach()
+                for name, off in (("1", 0), ("3", 2), ("6", 5)):
+                    c = (u + off).clamp(max=L_ - 1)
+                    ok = (u > 0) & (u + off < L_) & real_tok[rows, c]
+                    n_ok = ok.sum().clamp_min(1)
+                    losses["metric_tail_char_acc_" + name] = ((hit[rows, c] & ok).sum() / n_ok).detach()
+                    if off == 0:
+                        at_u = real_c.detach()[rows, c]
+                        losses["metric_tail_existence"] = ((at_u * ok).sum() / n_ok).detach()
+                        losses["metric_tail_label"] = ((label_c[rows, c] * ok).sum() / n_ok).detach()
+                        if bool(ok.any()):
+                            losses["metric_tail_existence_median"] = at_u[ok].float().median().detach()
             else:
                 positive_cos = F.cosine_similarity(
                     den_c.detach(), seq_c.detach(), dim=-1)
@@ -1013,11 +1056,27 @@ class ZonkeyLayer(nn.Module):
         n = estimate.shape[0]
         e = F.normalize(estimate.reshape(n, -1).float(), p=2, dim=-1)
         c = F.normalize(codes.reshape(n, -1).float(), p=2, dim=-1)
-        logits = 2 * torch.atanh((e @ c.t()).clamp(-1 + 1e-6, 1 - 1e-6))
-        probs = torch.softmax(logits, dim=-1)
-        same_source = (ids[:, None] == ids[None, :]) & (ids[:, None] >= 0)
-        same_source = same_source | torch.eye(n, dtype=torch.bool, device=ids.device)
-        return (probs * same_source.to(probs.dtype)).sum(-1).clamp(0.0, 1.0)
+        # IDENTIFIABILITY_POOL: the estimate competes against its own code and pool - 1 codes
+        # drawn from the batch (one draw for all rows), not against the whole batch. Against
+        # the whole batch the gate shrinks as the batch grows: with 8k level-0 windows an
+        # estimate 2 degrees from its code scored 0.12, the mean gate was 0.04-0.08 at every
+        # level and the gated reconstruction loss was all but switched off.
+        pools, level = getattr(Config, "IDENTIFIABILITY_POOL", None), getattr(self, "level", None)
+        pool = pools[level] if pools is not None and level is not None and level < len(pools) else None
+        if pool is None or int(pool) <= 0 or n <= int(pool):
+            logits = 2 * torch.atanh((e @ c.t()).clamp(-1 + 1e-6, 1 - 1e-6))
+            probs = torch.softmax(logits, dim=-1)
+            same_source = (ids[:, None] == ids[None, :]) & (ids[:, None] >= 0)
+            same_source = same_source | torch.eye(n, dtype=torch.bool, device=ids.device)
+            return (probs * same_source.to(probs.dtype)).sum(-1).clamp(0.0, 1.0)
+        idx = torch.randperm(n, device=e.device)[:int(pool) - 1]
+        own = 2 * torch.atanh((e * c).sum(-1).clamp(-1 + 1e-6, 1 - 1e-6))
+        others = 2 * torch.atanh((e @ c[idx].t()).clamp(-1 + 1e-6, 1 - 1e-6))
+        rows = torch.arange(n, device=e.device)
+        others = others.masked_fill(idx[None, :] == rows[:, None], float("-inf"))   # own code drawn: count it once
+        probs = torch.softmax(torch.cat([own[:, None], others], dim=-1), dim=-1)
+        same_source = (ids[idx][None, :] == ids[:, None]) & (ids[:, None] >= 0)
+        return (probs[:, 0] + (probs[:, 1:] * same_source.to(probs.dtype)).sum(-1)).clamp(0.0, 1.0)
 
     def _extra_negative_sims(self, denoised: torch.Tensor, share: torch.Tensor, extra: dict) -> torch.Tensor:
         """Cosines [B, L, K] of the prediction to extra negatives, -1 where unavailable (C5).
@@ -1852,15 +1911,35 @@ class ZonkeyLayer(nn.Module):
             if q_true > 0:
                 fresh = torch.rand(batch, device=clean_compressed.device) < q_true
                 center = torch.where(fresh.view(-1, *([1] * (recompressed.dim() - 1))), fm_source.detach(), recompressed)
-                sc_keep = ~fresh
+                # DIRTY_SELF_COND_PROB: the self-condition is drawn independently of the centre.
+                # None keeps the old coupling (self-condition exactly on the estimate-centred
+                # states). With the coupling the token tells the model which kind of state it
+                # holds: a self-conditioned state never carried evidence beyond the estimate, so
+                # the model learned to ignore the state, and with it the sampler's fresh noise,
+                # whenever it was self-conditioned (475k: two re-noisings of one estimate gave
+                # estimates 0.5 degrees apart with the token, 5.5 without, at level 0).
+                p_sc = getattr(Config, "DIRTY_SELF_COND_PROB", None)
+                if p_sc is None:
+                    sc_keep = ~fresh
+                else:
+                    sc_keep = torch.rand(batch, device=clean_compressed.device) < float(p_sc)
                 mid_weight = torch.where(fresh, torch.ones_like(mid_weight), mid_weight)
         dirty_self_cond = recompressed if Config.USE_SELF_COND else None
         dirty_share = splitter_existence_share * mid_weight.unsqueeze(1)
         dirty_flow = bool(getattr(Config, "DIRTY_FLOW_LOSS", False))
+        # DDMM_PATH_WEIGHT: this share of the DDMM pass's reconstruction loss scores the answer
+        # against the path from the estimate the state was built from (denoised_mid) to the truth,
+        # the rest against the truth alone (0 = the truth alone).
+        path_weight = getattr(Config, "DDMM_PATH_WEIGHT", 0.0)
+        if isinstance(path_weight, (list, tuple)):
+            path_weight = path_weight[self.level]
+        path_weight = float(path_weight or 0.0)
         denoised_dirty, dirty_losses, is_real_inferred_dirty = self.denoise_and_reconstruct(
             center, input_sequence, all_sentence_bos_probs, t_dirty, dirty_share,
             token_ids=token_ids,
             num_sentences_per_doc=num_sentences_per_doc,
+            previous_denoised=denoised_mid if path_weight > 0 else None,
+            path_weight=path_weight if path_weight > 0 else None,
             original_position=original_position,
             clean=False,
             fake_negatives=fake_negatives,
@@ -2001,6 +2080,9 @@ class ZonkeyLayer(nn.Module):
             losses["metric_fm_identifiable"] = fm_losses["metric_identifiable"]
         if "metric_identifiable" in dirty_losses:
             losses["metric_dirty_identifiable"] = dirty_losses["metric_identifiable"]
+        if "metric_path_ce" in dirty_losses:
+            losses["metric_dirty_path_ce"] = dirty_losses["metric_path_ce"]
+            losses["metric_dirty_path_t"] = dirty_losses["metric_path_t"]
         losses.update(interface_metrics)
         if self.diagnostics_this_step:
             with torch.no_grad():
@@ -2016,7 +2098,12 @@ class ZonkeyLayer(nn.Module):
         bos_probs_clamped = torch.clamp(bos_probs, min=Config.EPS)
         cum_not_bos = torch.exp(torch.cumsum(torch.log1p(-bos_probs_clamped), dim=1))
         is_real_inferred = cum_not_bos / cum_not_bos[:, 0].unsqueeze(1)
-        return torch.clamp(is_real_inferred, min=Config.EPS, max=1-Config.EPS)
+        # EXISTENCE_MIN: the smallest existence a position can have (label, estimate, and the
+        # weight the Compressor and Denoiser attend with). Its own setting because Config.EPS is
+        # also the optimizers' epsilon. The ownership shares have their own clamp (1e-4 per
+        # boundary, SOFT_BOUNDARY_SHARE in the Splitter).
+        floor = float(getattr(Config, "EXISTENCE_MIN", None) or Config.EPS)
+        return torch.clamp(is_real_inferred, min=floor, max=1-Config.EPS)
     
     def forward(self, input_sequence: torch.Tensor, is_real_doc_position_boolean: torch.Tensor,
                 token_ids: Optional[torch.Tensor] = None, mlm_only: Optional[bool] = False,
@@ -2062,6 +2149,10 @@ class ZonkeyLayer(nn.Module):
         )
 
         is_real_inferred = self.bos_probs_to_inferred_real_position(all_sentence_bos_probs) #with learning on the bos probs
+        # MISSED_BOUNDARY: the decoding module's existence label is built as if every boundary were
+        # missed with probability s (s behind one certain boundary, s^2 behind two), the same
+        # existence the ownership shares use. The Compressor above reads the Splitter's own.
+        label_bos_probs = self.segment_splitter.missed_boundary_probs(all_sentence_bos_probs, all_sentence_is_real)
 
         # Character range each kept window owns and its content id (utils/content_id.py).
         doc_of_window = original_position[:, 0, 0]
@@ -2107,7 +2198,7 @@ class ZonkeyLayer(nn.Module):
         denoised, compressed, losses, denoised_is_real_inferred, fake_negatives_for_upper = self.training_forward(
             all_sentence_vectors,
             is_real_inferred,
-            all_sentence_bos_probs,
+            label_bos_probs,
             all_p_exist_share,
             token_ids=all_tokens,
             num_sentences_per_doc=num_sentences_per_doc,
@@ -2208,8 +2299,11 @@ class ZonkeyLayer(nn.Module):
         fixed_compressed_vectors: Optional[torch.Tensor] = None,
         is_real_position: Optional[torch.Tensor] = None,
         existance_cutoff: float = 0.1,
-        treat_as_noisy: bool = False
+        treat_as_noisy: bool = False,
+        use_self_cond: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # use_self_cond: feed each step's estimate to the next step as the self-condition.
+        # None: this level's SAMPLE_SELF_COND (default on); needs Config.USE_SELF_COND.
         device = Config.DEVICE
         d_model = Config.D_MODEL[self.level]
         compression_vectors = Config.COMPRESSION_VECTORS[self.level]
@@ -2279,6 +2373,8 @@ class ZonkeyLayer(nn.Module):
             us = torch.linspace(u_start, 0.0, num_diffusion_steps + 1, dtype=torch.float64)
             ts = self.u_to_t(us).to(device=device, dtype=torch.float32)
             self_cond = None  # first step has no previous estimate (matches training)
+            feed_estimate = bool(Config.USE_SELF_COND) and bool(
+                self._level_setting("SAMPLE_SELF_COND", True) if use_self_cond is None else use_self_cond)
             for step in range(num_diffusion_steps):
                 t_cur = ts[step]
                 t_next = ts[step + 1]
@@ -2286,7 +2382,7 @@ class ZonkeyLayer(nn.Module):
                 denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_cur_b, self_cond=self_cond)
                 # Data prediction: re-compress the predicted clean sequence to get x1_hat.
                 x1_hat = self.compress(denoised, is_real_inferred)
-                if Config.USE_SELF_COND:
+                if feed_estimate:
                     self_cond = x1_hat  # feed this step's estimate to the next step
                 x_t_unit = F.normalize(x_t.reshape(batch_size, -1), p=2, dim=-1)
                 x1_unit = F.normalize(x1_hat.reshape(batch_size, -1), p=2, dim=-1)
@@ -2317,9 +2413,10 @@ class ZonkeyLayer(nn.Module):
             final_t = torch.zeros(batch_size, device=device)
             denoised, is_real_inferred = self.compressed_to_denoised(x_t, final_t, self_cond=None)
 
-        bos_probability_final = self.compute_bos_probability(denoised)
-        is_real_inferred_final = self.bos_probs_to_inferred_real_position(bos_probability_final)
-        
+        # The existence the decode itself reported (the same value the old recomputation from
+        # `denoised` gave; with BOUNDARY_HEAD_READS_DRAFT the head also needs the draft).
+        is_real_inferred_final = is_real_inferred
+
         existence_mask = (is_real_inferred_final > existance_cutoff).float()
 
         return denoised, existence_mask, is_real_inferred_final

@@ -85,6 +85,24 @@ class LinearEncoder(nn.Module):
         x = x.squeeze(-1)
         return x
 
+def _per_level(value, level, default):
+    """A config value that may be one number or a list with one entry per level."""
+    if isinstance(value, (list, tuple)):
+        value = value[level] if level < len(value) else value[-1]
+    return default if value is None else float(value)
+
+
+def missed_boundary(level):
+    """MISSED_BOUNDARY s of a level (0 = off): the probability with which a boundary is treated as
+    missed where the decoding module's training targets are built. A window then survives a
+    position of boundary probability p with probability 1 - (1 - s) p, so its existence is 1 on its
+    unit, s behind one certain boundary, s^2 behind two. Used for the ownership shares (forward)
+    and for the existence label (missed_boundary_probs); the Compressor reads the Splitter's own
+    existence."""
+    s = _per_level(getattr(Config, "MISSED_BOUNDARY", None), level, 0.0)
+    return min(max(s, 0.0), 0.5)
+
+
 def child_tokens(level):
     """Tokens per child at `level`: a child (one code of level-1, CV x d values) is read as
     CV[level-1] * D[level-1] / D[level] consecutive tokens of width D[level] (1 when the level
@@ -336,6 +354,15 @@ class SegmentSplitter(nn.Module):
         win = bos_probs[original_position[..., 0], pos]
         return torch.where(window_is_real > 0.5, win, torch.full_like(win, 1.0 - 1e-6))
 
+    def missed_boundary_probs(self, window_bos_probs, window_is_real):
+        """The windows' BOS probabilities as the decoding module's existence label reads them when
+        every boundary is missed with probability s (MISSED_BOUNDARY): p -> (1 - s) p on the text.
+        Past the text they are left alone: there the window must stop existing. Off: unchanged."""
+        s = missed_boundary(self.level)
+        if s <= 0.0:
+            return window_bos_probs
+        return torch.where(window_is_real > 0.5, window_bos_probs * (1.0 - s), window_bos_probs)
+
     def forward(self, input_sequence, is_real_position, deterministic=False, input_tokens=None):
         batch_size, full_seq_len, _ = input_sequence.shape
 
@@ -471,8 +498,22 @@ class SegmentSplitter(nn.Module):
             # drops the tail windows, the last kept window would otherwise get share ~1 on ~20
             # positions that belong to the next (dropped) window, i.e. full-weight training on
             # text its code barely sees.
+            # SOFT_BOUNDARY_SHARE (one number or one per level, default 1e-4 = the old clamp): the
+            # part of a window's existence that survives one certain boundary when the ownership
+            # shares are computed. At s, the next unit's characters are shared 1 : s between
+            # their own window and the previous one (s^2 for the one before), so every window is
+            # trained on the text behind its unit with weight about s, and every character's
+            # shares still sum to one. The existence label of the decoding module and the
+            # Compressor's attention bias do not use this value.
+            soft = min(max(_per_level(getattr(Config, "SOFT_BOUNDARY_SHARE", None), self.level, 1e-4), 1e-7), 0.5)
+            miss = missed_boundary(self.level)
             # Force float32 for log1p+cumsum+exp to avoid float16 underflow
-            log_one_minus_probs = torch.log1p(-temp_bos_all.float().clamp(max=0.9999, min=0.0001))
+            if miss > 0.0:
+                # MISSED_BOUNDARY: the same existence the decoding module's label uses
+                # (missed_boundary_probs), 1 - (1 - s) p per position.
+                log_one_minus_probs = torch.log1p(-(temp_bos_all.float() * (1.0 - miss)).clamp(min=0.0001))
+            else:
+                log_one_minus_probs = torch.log1p(-temp_bos_all.float().clamp(max=1.0 - soft, min=0.0001))
             log_one_minus_probs[:, 0] = 0
             log_p_exist = torch.cumsum(log_one_minus_probs, dim=1)
             p_exist_all = torch.exp(log_p_exist)
@@ -495,8 +536,20 @@ class SegmentSplitter(nn.Module):
             owned_end = torch.minimum(next_start, bos_positions + max_sentence_length).clamp(max=real_len_b)
             all_owned_end[idx_slice] = torch.maximum(owned_end, bos_positions + 1)
 
+            # SHARE_TOTAL_FLOOR: a token that no window of the document believes in is owned
+            # by no one. Without the floor the last kept window gets share ~1 on every token
+            # behind its boundary that nothing else covers, at an existence of 1e-4: no window
+            # may start in the last max_sentence_length positions of the buffer, so in a
+            # document cut at the buffer end the last ~20 characters have no owner.
+            # MEASURED 2026-11-26: that accident was what taught level 0 to spell the text behind
+            # its unit. On the 1,024-character documents the PC's loader workers produce (10 of 16
+            # are cut at the buffer end) the old rule put 0.98% of level 0's loss weight behind
+            # the unit; a floor of 0.01 leaves 0.017%, and 5k steps later the decoding module no
+            # longer spelled that text (existence estimate behind the unit 0.04 -> 0.005). So a
+            # floor at level 0 needs SOFT_BOUNDARY_SHARE (above) or it removes the tail's teacher.
             p_exist_totals = p_exist_sum[pos_clamped]
-            p_exist_share = p_exist / (p_exist_totals + 1e-10)
+            share_floor = _per_level(getattr(Config, "SHARE_TOTAL_FLOOR", 0.0), self.level, 0.0)   # number or per level
+            p_exist_share = p_exist / p_exist_totals.clamp_min(max(share_floor, 1e-10))
             p_exist_share = p_exist_share.masked_fill(~valid, 0)
             
             all_p_exist_share[idx_slice] = p_exist_share

@@ -53,6 +53,79 @@ def _regression_blend(ce_per_pos, pos_cos, noise_level, regression_power):
     return (1.0 - w) * ce_per_pos + w * reg
 
 
+def _token_path_ce(encoded_sequences, previous_denoised, W, original_tokens, splitter_existence_share):
+    """Path term of the DDMM answer at level 0, per position (the March-June 2026 objective).
+
+    The answer is classified among the characters, but every character w is represented by the point
+    (1 - t) * previous + t * W[w] on the chord from the previous (noisier) answer to its embedding,
+    with one t per window: the fraction at which the arc from the previous answer to the true
+    characters comes closest to the answer. So an answer anywhere on the way from the previous answer
+    to the truth scores about zero, an answer that is the previous answer again (t = 0, all points
+    coincide) scores log V, and in between the term scores the direction of the move, not its length.
+    Returns (ce [B, L], t [B])."""
+    B, L, _ = encoded_sequences.shape
+    _, _, optimal_t = arc_cosine_similarity_seq(
+        previous_denoised, encoded_sequences, W[original_tokens], splitter_existence_share)
+    t = optimal_t.view(B, 1, 1)
+    one_minus_t = 1.0 - t
+    E_norm = F.normalize(encoded_sequences, p=2, dim=-1)
+    numer = one_minus_t * (E_norm * previous_denoised).sum(-1, keepdim=True) + t * torch.matmul(E_norm, W.t())
+    denom_sq = ((one_minus_t ** 2) * (previous_denoised * previous_denoised).sum(-1, keepdim=True)
+                + 2 * one_minus_t * t * torch.matmul(previous_denoised, W.t())
+                + (t ** 2) * (W * W).sum(-1))
+    sims = numer / torch.sqrt(denom_sq.clamp(min=Config.EPS ** 2))
+    logits = 2 * torch.atanh(torch.clamp(sims, min=Config.EPS - 1, max=1 - Config.EPS))
+    ce = F.cross_entropy(logits.reshape(B * L, -1), original_tokens.reshape(B * L), reduction='none')
+    return ce.reshape(B, L), optimal_t
+
+
+def _child_path_ce(denoised, previous_denoised, target_sequences, splitter_existence_share, sampled_indices, fake_neg_norm):
+    """Path term of the DDMM answer at levels >= 1, per slot: the rule of _token_path_ce.
+
+    Same candidates and same labels as the direct term (the true child, the other children drawn
+    for it, the fake negatives); only the similarity changes. Every candidate c is represented by
+    the point at fraction t of the arc from THIS slot's previous answer to c, with one t per window
+    (the fraction at which the arcs to the true children come closest to the answers). So an answer
+    anywhere on the way from its previous answer to the truth scores about zero, and the previous
+    answer again (t = 0, all points coincide) scores log(1 + negatives): the term scores the
+    direction of the move. (The March-June 2026 code put each negative on the arc from ITS OWN
+    previous answer; a slot that had not moved was then far from every negative and scored as a hit,
+    which pays for repeating the estimate.) Previous answers and children are compared as unit
+    vectors. Returns (ce [N], t [batch])."""
+    batch, seq_len, hidden = denoised.shape
+    N = batch * seq_len
+    prev_u = F.normalize(previous_denoised, p=2, dim=-1)
+    targ_u = F.normalize(target_sequences, p=2, dim=-1)
+    pos_sim, _, optimal_t = arc_cosine_similarity_seq(prev_u, denoised, targ_u, splitter_existence_share)
+    d_n = F.normalize(denoised.reshape(N, hidden), p=2, dim=-1)
+    prev_flat, targ_flat = prev_u.reshape(N, hidden), targ_u.reshape(N, hidden)
+    t = optimal_t.view(batch, 1).repeat_interleave(seq_len, dim=0)          # (N, 1)
+    d_prev = (d_n * prev_flat).sum(-1, keepdim=True)                        # answer . own previous answer
+
+    def on_the_way(d_cand, prev_cand):
+        """cos(answer, point at fraction t of the arc previous answer -> candidate), from the cosines
+        of the answer and of the previous answer to the candidate."""
+        omega = torch.acos(prev_cand.clamp(-1.0 + 1e-6, 1.0 - 1e-6))
+        return (torch.sin((1.0 - t) * omega) * d_prev + torch.sin(t * omega) * d_cand) / torch.sin(omega)
+
+    neg = on_the_way(gathered_dot(d_n, targ_flat, sampled_indices), gathered_dot(prev_flat, targ_flat, sampled_indices))
+    if fake_neg_norm is not None:
+        neg = torch.cat([neg, on_the_way(torch.matmul(d_n, fake_neg_norm.T), torch.matmul(prev_flat, fake_neg_norm.T))], dim=1)
+    all_sim = torch.cat([pos_sim.reshape(N, 1), neg], dim=1)
+    logits = 2 * torch.atanh(torch.clamp(all_sim, min=Config.EPS - 1, max=1 - Config.EPS))
+    ce = F.cross_entropy(logits, torch.zeros(N, dtype=torch.long, device=denoised.device), reduction='none')
+    return ce, optimal_t
+
+
+def _path_metrics(metric_out, path_ce, optimal_t, splitter_existence_share):
+    if metric_out is None:
+        return
+    with torch.no_grad():
+        share = splitter_existence_share
+        metric_out["path_ce"] = ((path_ce.detach().reshape(share.shape) * share).sum() / (share.sum() + Config.EPS)).detach()
+        metric_out["path_t"] = optimal_t.detach().float().mean()
+
+
 def calculate_token_loss(
     original_tokens,
     encoded_sequences,
@@ -66,7 +139,12 @@ def calculate_token_loss(
     detach_table=False,
     metric_out=None,
     metric_sample_weight=None,
+    path_weight=None,
 ):
+    # path_weight: with previous_denoised, the DDMM path term (see _token_path_ce) replaces this
+    # share of the direct cross-entropy, per position, inside the current loss (weights, gate and
+    # regression blend unchanged; metric_out["value"] stays the direct term alone). Without it
+    # (None) a previous_denoised runs the old stand-alone branch below, kept for reference.
     # detach_table: the char table is a target here (generative passes, interface loss),
     # so this loss trains the decoder only and never moves the embeddings.
     # metric_out: optional dict; receives "value", the same loss (no grad) with
@@ -81,7 +159,7 @@ def calculate_token_loss(
         W = W.detach()
     true_ids = original_tokens.reshape(BL)
 
-    if previous_denoised is not None:
+    if previous_denoised is not None and path_weight is None:
         # Get target embeddings for optimal_t computation
         target_embeddings = W[original_tokens]  # (B, L, D)
 
@@ -141,9 +219,14 @@ def calculate_token_loss(
         exact_sims = torch.matmul(E_norm, W_norm.t())
         sims = 2 * torch.atanh(torch.clamp(exact_sims, min=Config.EPS-1, max=1-Config.EPS))
         logits = sims
-        loss = F.cross_entropy(logits, true_ids, reduction='none').reshape(B, L)
+        direct_ce = F.cross_entropy(logits, true_ids, reduction='none').reshape(B, L)
         pos_cos = exact_sims.gather(1, true_ids.view(BL, 1)).squeeze(1).reshape(B, L)
-        loss = _regression_blend(loss, pos_cos, noise_level, regression_power)
+        loss = _regression_blend(direct_ce, pos_cos, noise_level, regression_power)
+        loss_ref = loss
+        if previous_denoised is not None and path_weight:
+            path_ce, path_t = _token_path_ce(encoded_sequences, previous_denoised, W, original_tokens, splitter_existence_share)
+            loss = _regression_blend((1.0 - path_weight) * direct_ce + path_weight * path_ce, pos_cos, noise_level, regression_power)
+            _path_metrics(metric_out, path_ce, path_t, splitter_existence_share)
         w = splitter_existence_share
         if sample_weight is not None:
             w = w * sample_weight.reshape(-1, 1).to(dtype=w.dtype)
@@ -152,7 +235,7 @@ def calculate_token_loss(
                 w_ref = splitter_existence_share
                 if metric_sample_weight is not None:
                     w_ref = w_ref * metric_sample_weight.reshape(-1, 1).to(dtype=w_ref.dtype)
-                metric_out["value"] = ((loss.detach() * w_ref).sum() / (splitter_existence_share.sum() + Config.EPS)).detach()
+                metric_out["value"] = ((loss_ref.detach() * w_ref).sum() / (splitter_existence_share.sum() + Config.EPS)).detach()
         # Divide by un-gated existence so (1-t)^p actually shrinks the scalar, not just re-averages.
         loss = (loss * w).sum() / (splitter_existence_share.sum() + Config.EPS)
         return loss, None
@@ -175,7 +258,10 @@ def calculate_reconstruction_loss(
     metric_out=None,
     metric_sample_weight=None,
     source_ids=None,
+    path_weight=None,
 ):
+    # path_weight: as in calculate_token_loss; the path term is _child_path_ce and shares the
+    # direct term's sampled negatives. Not combined with extra_neg_sim (clean pass only).
     # extra_neg_sim: optional [batch, seq_len, K] cosines of the prediction to extra negatives
     # (context guesses, mined neighbours), -1 where unavailable; appended after the fakes.
     # metric_out: optional dict; receives "value", the loss (no grad) without the extra
@@ -195,7 +281,7 @@ def calculate_reconstruction_loss(
     if N <= 1:
         return torch.tensor(0.0, device=device, requires_grad=True), None
     
-    if previous_denoised is not None:
+    if previous_denoised is not None and path_weight is None:
         # === SEGMENT LOSS using sequence-level optimal_t for BOTH positive AND negatives ===
         pos_sim, _, optimal_t = arc_cosine_similarity_seq(
             previous_denoised,
@@ -352,6 +438,11 @@ def calculate_reconstruction_loss(
         else:
             ce_loss = contrastive_ce(denoised_norm, target_norm, None)
             ce_plain = ce_loss.detach()
+            if previous_denoised is not None and path_weight:
+                path_ce, path_t = _child_path_ce(denoised, previous_denoised, target_sequences, splitter_existence_share,
+                                                 sampled_indices, fake_neg_norm)
+                ce_loss = (1.0 - path_weight) * ce_loss + path_weight * path_ce
+                _path_metrics(metric_out, path_ce, path_t, splitter_existence_share)
 
         pos_cos = pos_sim.reshape(batch, seq_len)
         direct_w = float(getattr(Config, "DIRECT_COSINE_WEIGHT", 0.0))
