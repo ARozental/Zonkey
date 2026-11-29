@@ -154,3 +154,6 @@ data/processed/
 *.out
 *.err
 tensorboard_stdout.log
+
+# logs of scripts/cloud/run_forever.sh
+run_logs/

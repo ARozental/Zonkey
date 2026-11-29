@@ -301,3 +301,50 @@ Run config: `configs/overhaul_l3_stacked_ar.json` (the stacked config plus the f
   trainer's sample print shows, per level with the pass: the prompt, the real text after it, the
   AR continuation, and a document started from nothing.
 - Tests: `tests/test_ar.py`.
+
+## Several GPUs in one machine (2026-11-29, `NUM_GPUS`, 1 by default)
+
+`NUM_GPUS` > 1 (or `scripts/train.py --num_gpus N`) starts one process per GPU with Lightning's DDP
+launcher. `BATCH_SIZE` and `MAX_SEQUENCES_PER_BATCH` are then per GPU: a step sees
+`NUM_GPUS * BATCH_SIZE` documents. With `NUM_GPUS` 1 nothing changes.
+
+- **Gradients are averaged by hand** (`PlZonkey._average_gradients`: one buffer, one all_reduce per
+  step), not by torch's `DistributedDataParallel`. Its reducer fails when one parameter receives
+  gradient from several checkpointed segments, and `GRADIENT_CHECKPOINT_SCOPE: "stack_layers"`
+  checkpoints every layer of stacks that run in dozens of passes. `ManualSyncDDPStrategy`
+  (utils/helper_functions.py) keeps Lightning's processes and rank-zero checkpointing and leaves the
+  wrapper out; every rank starts from rank 0's parameters and buffers.
+- **Every rank takes the same optimizer step** on the averaged gradient with the single-device
+  optimizer (NorMuon included). `muon.MuonWithAuxAdam`, which splits the orthogonalization between
+  ranks, is not used.
+- **`DDP_RESYNC_EVERY_N_STEPS`** (500): the largest absolute difference between any rank's
+  parameters and rank 0's is printed and logged (`ddp/param_spread`), then rank 0's parameters are
+  copied to all. In the CPU test the difference is exactly 0.
+- **Per GPU:** negatives, code banks and queues. **Rank 0 only:** the EMA, TensorBoard, the sample
+  prints and the checkpoints. `loss/total`, `loss/progress` and `loss/progress_k` are means over
+  the GPUs; the `level_k/` tags are rank 0's documents only.
+- **Documents:** `ShardedShuffleSampler` (data/wiki_chars.py) gives every rank a disjoint share of
+  one shuffled order; the order is new at every start of a run, so a resumed run does not replay
+  the part it was interrupted in.
+- **`SAVE_LATEST_EVERY_N_STEPS`**: one rolling `latest.ckpt` next to the numbered checkpoints, for
+  machines that can be taken away. `scripts/cloud/run_forever.sh` restarts a failed run from the
+  newest checkpoint; `scripts/cloud/setup.sh` prepares a machine (untested on one).
+- A checkpoint of a one-GPU run continues on several GPUs and the other way round (same
+  parameters, same optimizer state).
+- `tests/test_multi_gpu.py`: two CPU processes train the small stacked AR model with per-layer
+  checkpointing, save, resume, and continue a one-process checkpoint. Not yet run on real GPUs.
+
+What several GPUs do NOT change: the time of one step. They put more documents into each step
+(`NUM_GPUS` x), or, with a smaller `BATCH_SIZE` per GPU, make steps shorter. Everything scheduled in
+steps (warmup, the price ramp, the decay horizon, the EMA) keeps its meaning per step.
+
+`scripts/calibrate_gpu.py` measures on one GPU the worst-case memory and the seconds per step for a
+list of per-GPU batch sizes, with gradient checkpointing on and off, and projects steps and
+documents per hour on N GPUs. Run it before choosing a config for a new kind of GPU.
+
+`configs/overhaul_l3_stacked_ar_g7e.json` (8 x RTX PRO 6000 Blackwell, 96 GB): the AR config with
+15 documents and half the window caps per GPU (120 documents per step), `LR_DECAY_STEPS` and
+`MAX_STEPS` 500000, a rolling checkpoint every 500 steps. The per-GPU batch is a guess until the
+calibration has run on that GPU: with an optimizer whose step length does not grow with the batch,
+more steps per hour are worth more than more documents per step, and half the PC's batch per GPU
+should give about 1.6 times the PC's steps per hour at 4 times its documents per step.

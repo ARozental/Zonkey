@@ -90,22 +90,59 @@ class WikipediaCharsDataset(Dataset):
         return {"tokens": torch.tensor(tokens, dtype=torch.long),
                 "prefix_hash": torch.tensor(prefix_hash(tokens), dtype=torch.long)}
 
+class ShardedShuffleSampler(torch.utils.data.Sampler):
+    """Several GPUs (Config.NUM_GPUS): every rank builds the SAME shuffled order of all documents
+    (from the seed and the epoch) and takes every world_size-th one, so the documents of a step
+    are disjoint between the GPUs and an epoch reads the data once. The order is cut to a whole
+    number of batches per rank: the ranks meet in every step to average their gradients, so they
+    must take the same number of steps. The seed is drawn once per start of a run (run_trainer),
+    so a resumed run does not replay the order it was interrupted in."""
+
+    def __init__(self, num_documents: int, world_size: int, rank: int, batch_size: int, seed: int):
+        assert 0 <= rank < world_size
+        self.num_documents, self.world_size, self.rank, self.seed = int(num_documents), int(world_size), int(rank), int(seed)
+        self.per_rank = (self.num_documents // (self.world_size * int(batch_size))) * int(batch_size)
+        assert self.per_rank > 0, "fewer documents than one batch per rank"
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:       # Lightning calls this at the start of every epoch
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return self.per_rank
+
+    def __iter__(self):
+        generator = torch.Generator()
+        generator.manual_seed(self.seed + self.epoch)
+        order = torch.randperm(self.num_documents, generator=generator)
+        return iter(order[: self.per_rank * self.world_size][self.rank :: self.world_size].tolist())
+
+
 def create_dataloader(
     batch_size: int = 3,
     max_examples: int | None = None,
     num_workers: int = 0,
     shuffle: bool = True,
     max_doc_length: int | None = None,
+    world_size: int = 1,
+    rank: int = 0,
+    seed: int = 0,
 ) -> torch.utils.data.DataLoader:
     dataset = WikipediaCharsDataset(max_examples=max_examples, max_doc_length=max_doc_length)
-    print(f"Data: documents are cut at {dataset.max_doc_length} characters, {batch_size} per batch, {num_workers} workers")
+    print(f"Data: documents are cut at {dataset.max_doc_length} characters, {batch_size} per batch, {num_workers} workers"
+          + (f", rank {rank} of {world_size} (a step holds {world_size * batch_size} documents)" if world_size > 1 else ""))
 
     collate_fn = partial(collate_char)
+    sampler = None
+    if world_size > 1:
+        sampler = ShardedShuffleSampler(len(dataset), world_size, rank, batch_size, seed)
 
     return torch.utils.data.DataLoader(
         dataset,
         batch_size=batch_size,
-        shuffle=shuffle,
+        shuffle=shuffle if sampler is None else False,
+        sampler=sampler,
+        drop_last=sampler is not None,
         num_workers=num_workers,
         persistent_workers=(num_workers > 0),
         pin_memory=True,

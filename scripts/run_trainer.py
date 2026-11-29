@@ -18,10 +18,22 @@ from data.wiki_chars import create_dataloader
 
 
 def run_training(args):
-    time_now = datetime.now()
+    # Several GPUs (Config.NUM_GPUS): Lightning starts this script once more per extra GPU, with
+    # LOCAL_RANK set, when rank 0 reaches trainer.fit. What the ranks must agree on is handed
+    # down through the environment, which those processes inherit.
+    num_gpus = max(1, int(getattr(Config, "NUM_GPUS", 1) or 1))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    if num_gpus > 1 and Config.DEVICE == "cuda" and torch.cuda.is_available():
+        # "cuda" (Config.DEVICE, used all over the model) then means this rank's own GPU.
+        torch.cuda.set_device(local_rank)
+    # One run id for every rank (the checkpoint and TensorBoard directory name).
+    run_id = os.environ.setdefault("ZONKEY_RUN_ID", datetime.now().strftime("%Y%m%d-%H%M%S"))
+    time_now = datetime.strptime(run_id, "%Y%m%d-%H%M%S")
+    # One document order for every rank, new at every start of a run.
+    data_seed = int(os.environ.setdefault("ZONKEY_DATA_SEED", str(int.from_bytes(os.urandom(4), "little"))))
 
-    # Initialize TensorBoard writer
-    tb_writer = make_tb_writer(time_now)
+    # Initialize TensorBoard writer (rank 0 only)
+    tb_writer = make_tb_writer(time_now) if local_rank == 0 else None
 
     # Model init or resume from checkpoint if provided
     ckpt_path = None
@@ -86,14 +98,15 @@ def run_training(args):
         model = PlZonkey(writer=tb_writer)
 
     # Optional: run memory calibration before training
-    if getattr(args, 'calibrate', False):
+    if getattr(args, 'calibrate', False) and local_rank == 0:
         fits = model.calibrate_memory()
         if not fits:
             print("Aborting: worst-case batch does not fit in GPU memory.")
             return
 
     # Data & Trainer
-    dataloader = create_dataloader(batch_size=Config.BATCH_SIZE, num_workers=Config.NUM_WORKERS)
+    dataloader = create_dataloader(batch_size=Config.BATCH_SIZE, num_workers=Config.NUM_WORKERS,
+                                   world_size=num_gpus, rank=local_rank, seed=data_seed)
     trainer = pl.Trainer(**make_trainer_config(time_now))
     
     # Pass ckpt_path to trainer.fit() to restore trainer state (global_step, epoch, etc.)

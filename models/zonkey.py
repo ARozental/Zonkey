@@ -124,7 +124,8 @@ class PlZonkey(pl.LightningModule):
         self.tb_writer = writer
         # EMA of weights (generation samples from the EMA copy). Stored on CPU to
         # keep GPU memory free; updated in place (one persistent buffer, not realloc).
-        self.use_ema = bool(getattr(Config, "USE_EMA", False))
+        # Several GPUs: the EMA (sample prints and checkpoints) is kept on rank 0 only.
+        self.use_ema = bool(getattr(Config, "USE_EMA", False)) and int(os.environ.get("LOCAL_RANK", "0")) == 0
         self.ema_decay = float(getattr(Config, "EMA_DECAY", 0.999))
         self.ema_update_every = max(1, int(getattr(Config, "EMA_UPDATE_EVERY", 1)))
         self._ema = None  # lazily initialized list parallel to trainable params
@@ -132,6 +133,82 @@ class PlZonkey(pl.LightningModule):
         # to the checkpoint's step on a weights-only resume (Lightning restarts global_step at 0).
         self._schedule_offset = int(getattr(Config, "LR_SCHEDULE_OFFSET", 0) or 0)
         self._run_start_step = 0
+
+    # ---- several GPUs (Config.NUM_GPUS) ----
+    @staticmethod
+    def _world():
+        return dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
+
+    def _is_rank_zero(self):
+        trainer = getattr(self, "_trainer", None)
+        if trainer is not None:
+            return bool(trainer.is_global_zero)
+        return int(os.environ.get("LOCAL_RANK", "0")) == 0
+
+    def _average_gradients(self):
+        """Replace every gradient by its mean over the ranks: the gradient of the mean loss over all
+        the GPUs' documents. One buffer and one all_reduce per step (0.7 GB at 184M parameters).
+        A parameter one rank did not use (no gradient there) counts as zero, as the optimizers
+        treat it on one GPU. Every rank then takes the identical optimizer step."""
+        world = self._world()
+        if world <= 1:
+            return
+        params = [p for p in self.model.parameters() if p.requires_grad]
+        for p in params:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+        flat = torch.cat([p.grad.reshape(-1).float() for p in params])
+        dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+        flat.div_(world)
+        offset = 0
+        for p in params:
+            n = p.numel()
+            p.grad.copy_(flat[offset:offset + n].view_as(p.grad))
+            offset += n
+
+    @torch.no_grad()
+    def _resync_parameters(self, log_step):
+        """Every DDP_RESYNC_EVERY_N_STEPS: the largest absolute difference between any rank's
+        parameters and rank 0's (ddp/param_spread; identical steps on identical gradients should
+        give 0 or rounding), then rank 0's parameters on every rank. The optimizer buffers are
+        not copied: they are built from the same averaged gradients."""
+        every = int(getattr(Config, "DDP_RESYNC_EVERY_N_STEPS", 0) or 0)
+        world = self._world()
+        if world <= 1 or every <= 0 or int(self.global_step) <= 0 or int(self.global_step) % every != 0:
+            return
+        params = list(self.model.parameters())
+        own = torch.cat([p.detach().reshape(-1).float() for p in params])
+        ref = own.clone()
+        dist.broadcast(ref, src=0)
+        spread = (own - ref).abs().max().reshape(1)
+        dist.all_reduce(spread, op=dist.ReduceOp.MAX)
+        if not self._is_rank_zero():
+            offset = 0
+            for p in params:
+                n = p.numel()
+                p.copy_(ref[offset:offset + n].view_as(p))
+                offset += n
+        else:
+            print(f"ddp: step {int(self.global_step)}, largest parameter difference between the {world} ranks "
+                  f"before copying rank 0's: {float(spread.item()):.3e}")
+            if self.tb_writer is not None:
+                self.tb_writer.add_scalar("ddp/param_spread", float(spread.item()), log_step)
+
+    def _mean_over_ranks(self, total_loss, progress_total, progress_levels):
+        """loss/total, loss/progress and its per-level parts as means over the ranks (floats;
+        None where no rank has the level). Every rank must call this in the same steps."""
+        vals = [total_loss.detach().float().reshape(()), progress_total.detach().float().reshape(())]
+        have = [1.0, 1.0]
+        for v in progress_levels:
+            vals.append(v.detach().float().reshape(()) if v is not None else total_loss.new_zeros(()).float())
+            have.append(0.0 if v is None else 1.0)
+        packed = torch.stack(vals + [total_loss.new_tensor(h).float() for h in have])
+        if self._world() > 1:
+            dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+        k = len(vals)
+        sums, counts = packed[:k].tolist(), packed[k:].tolist()
+        means = [(x / c if c > 0 else None) for x, c in zip(sums, counts)]
+        return means[0], means[1], means[2:]
 
     def _ema_params(self):
         # Fixed at the first call: the EMA list must not change when levels are frozen for a while
@@ -455,6 +532,7 @@ class PlZonkey(pl.LightningModule):
         should_step = (batch_idx + 1) % Config.GRAD_ACCUMULATION_STEPS == 0
 
         if should_step:
+            self._average_gradients()          # several GPUs: the mean gradient over all of them
             factor = self._lr_factor()
             for group in optimizer.param_groups:
                 group["lr"] = group.get("base_lr", Config.LEARNING_RATE) * factor
@@ -462,17 +540,21 @@ class PlZonkey(pl.LightningModule):
                 self.clip_gradients(optimizer, gradient_clip_val=Config.GRAD_CLIP_VAL, gradient_clip_algorithm="norm")
             optimizer.step()
             optimizer.zero_grad()
+            self._resync_parameters(log_step)
             if self.use_ema and (int(self.global_step) % self.ema_update_every == 0):
                 self._ema_update()
 
-        if should_log and self.tb_writer is not None:
-            self.tb_writer.add_scalar("loss/total", float(total_loss.item()), log_step)
-            # The fixed-task version of loss/total (see aggregate_progress).
+        if should_log and (self.tb_writer is not None or self._world() > 1):
+            # The fixed-task version of loss/total (see aggregate_progress). With several GPUs
+            # these are means over all of them (every rank takes part, rank 0 writes).
             progress_total, progress_levels = aggregate_progress(leveled_losses)
-            self.tb_writer.add_scalar("loss/progress", float(progress_total.item()), log_step)
-            for l, value in enumerate(progress_levels):
+            total_mean, progress_mean, level_means = self._mean_over_ranks(total_loss, progress_total, progress_levels)
+        if should_log and self.tb_writer is not None:
+            self.tb_writer.add_scalar("loss/total", total_mean, log_step)
+            self.tb_writer.add_scalar("loss/progress", progress_mean, log_step)
+            for l, value in enumerate(level_means):
                 if value is not None:
-                    self.tb_writer.add_scalar(f"loss/progress_{l}", float(value.item()), log_step)
+                    self.tb_writer.add_scalar(f"loss/progress_{l}", value, log_step)
             # Learning rate of each group (Muon group first, as before; Adam group separately).
             for group in optimizer.param_groups:
                 tag = "training/learning_rate" if group.get("use_muon", True) else "training/learning_rate_adam"
@@ -488,6 +570,8 @@ class PlZonkey(pl.LightningModule):
         return None
 
     def _print_samples(self, batch, _print_step):
+        if not self._is_rank_zero():      # several GPUs: the other ranks wait in the next step's all_reduce
+            return
         if (_print_step % int(Config.PRINT_EVERY_N_STEPS) == 0) and (_print_step > 0):
             with torch.no_grad():
                 _tb_text_buf = None
@@ -702,14 +786,11 @@ class PlZonkey(pl.LightningModule):
                                             eps=Config.EPS, use_muon=False))
                     group_scales.append(s)
             
-            # Detect if we're in distributed training mode
-            is_distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
-            
-            if neuron_norm and is_distributed:
-                raise NotImplementedError("MUON_NEURON_NORM (NorMuon) is implemented in the single-device optimizers only")
-            if is_distributed:
-                optimizer = MuonWithAuxAdam(param_groups)
-            elif getattr(Config, "FAST_OPTIMIZER", True):
+            # Several GPUs: training_step averages the gradients over the ranks before the step
+            # (_average_gradients), so every rank takes the same single-device step, NorMuon
+            # included. muon.MuonWithAuxAdam, which splits the orthogonalization between ranks
+            # and needs torch's own gradient synchronization, is not used.
+            if getattr(Config, "FAST_OPTIMIZER", True):
                 # Same update and state layout, batched (muon.py); checkpoints load either way.
                 optimizer = FastSingleDeviceMuonWithAuxAdam(param_groups)
             else:

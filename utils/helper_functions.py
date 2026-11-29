@@ -1,6 +1,7 @@
 from configs.default_config import Config
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import ModelCheckpoint
+from pytorch_lightning.strategies import DDPStrategy
 from pytorch_lightning.plugins.io import TorchCheckpointIO
 from torch.utils.tensorboard import SummaryWriter
 import os as _os
@@ -206,13 +207,18 @@ def make_trainer_config(time_now):
         save_top_k=getattr(Config, "SAVE_TOP_K", -1),
         dirpath=str(run_root),
     )
+    # Several GPUs (Config.NUM_GPUS): one process per device, see ManualSyncDDPStrategy below.
+    # With DEVICE "cpu" the same code runs as NUM_GPUS CPU processes (tests/test_multi_gpu.py).
+    num_devices = max(1, int(getattr(Config, "NUM_GPUS", 1) or 1))
     # Map Config.DEVICE to Lightning accelerator/devices
     if Config.DEVICE == "cuda" and torch.cuda.is_available():
         accelerator = "gpu"
-        devices = 1
+        devices = num_devices
+        if num_devices > torch.cuda.device_count():
+            raise RuntimeError(f"NUM_GPUS is {num_devices}, this machine has {torch.cuda.device_count()} GPU(s)")
     elif Config.DEVICE == "cpu":
         accelerator = "cpu"
-        devices = 1
+        devices = num_devices
     else:
         # Fallback (e.g., mps)
         accelerator = Config.DEVICE
@@ -225,13 +231,37 @@ def make_trainer_config(time_now):
         "precision": Config.PRECISION,
         "plugins": [SameDirCheckpointIO()],
     }
+    if devices > 1:
+        trainer_config["strategy"] = ManualSyncDDPStrategy()
+        # data/wiki_chars.py gives every rank its own share of the documents (ShardedShuffleSampler).
+        trainer_config["use_distributed_sampler"] = False
     if Config.MAX_EPOCHS and Config.MAX_EPOCHS > 0 and not Config.MAX_STEPS:
         trainer_config["max_epochs"] = Config.MAX_EPOCHS
     else:
         trainer_config["max_steps"] = Config.MAX_STEPS
+    callbacks = []
     if Config.SAVE_EVERY_N_STEPS and Config.SAVE_EVERY_N_STEPS > 0:
-        trainer_config["callbacks"] = [checkpoint_callback]
+        callbacks.append(checkpoint_callback)
+    latest_every = int(getattr(Config, "SAVE_LATEST_EVERY_N_STEPS", 0) or 0)
+    if latest_every > 0:
+        # One file, rewritten in place (SameDirCheckpointIO writes a sibling temp file and renames
+        # it, so an interrupted write leaves the previous latest.ckpt intact).
+        callbacks.append(ModelCheckpoint(every_n_train_steps=latest_every, save_top_k=1, dirpath=str(run_root),
+                                         filename="latest", enable_version_counter=False))
+    if callbacks:
+        trainer_config["callbacks"] = callbacks
     return trainer_config
+
+
+class ManualSyncDDPStrategy(DDPStrategy):
+    """Lightning's DDP processes, rank-zero checkpointing and device placement, WITHOUT wrapping
+    the module in torch's DistributedDataParallel. PlZonkey.training_step averages the gradients
+    over the ranks itself (see Config.NUM_GPUS for why). Here every rank only starts from rank 0's
+    parameters and buffers."""
+
+    def configure_ddp(self) -> None:
+        from pytorch_lightning.overrides.distributed import _sync_module_states
+        _sync_module_states(self.model)
 
 def calculate_spherical_uniformity_loss(
     compressed: torch.Tensor,

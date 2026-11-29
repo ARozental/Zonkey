@@ -90,6 +90,25 @@ class Config:
     GRAD_CLIP_VAL = 0
     GRAD_ACCUMULATION_STEPS = 1  # Number of steps to accumulate gradients (1 = no accumulation)
     PRECISION = "32-true"  # Lightning precision: "32-true", "16-mixed", "bf16-mixed"
+
+    # ---- Several GPUs in one machine ----
+    # NUM_GPUS > 1 starts one process per GPU (Lightning's DDP launcher). BATCH_SIZE and
+    # MAX_SEQUENCES_PER_BATCH are then PER GPU: one step sees NUM_GPUS * BATCH_SIZE documents.
+    # The gradients are averaged over the GPUs in training_step (PlZonkey._average_gradients)
+    # and every GPU then takes the same optimizer step. torch's DistributedDataParallel is not
+    # used: its reducer fails when one parameter receives gradient from several checkpointed
+    # segments ("mark a variable ready only once"), which is what per-layer gradient
+    # checkpointing of stacks that run in many passes does. Negatives, code banks and queues
+    # stay per GPU; the EMA, TensorBoard, the sample prints and the checkpoints are rank 0's
+    # (loss/total and loss/progress are means over the GPUs, the level_k/ tags are rank 0's).
+    NUM_GPUS = 1
+    # Every this many steps the ranks' parameters are compared with rank 0's (logged as
+    # ddp/param_spread, the largest absolute difference) and rank 0's are copied to all, so that
+    # rounding differences between GPUs cannot accumulate. 0: never.
+    DDP_RESYNC_EVERY_N_STEPS = 500
+    # > 0: also keep one rolling checkpoint "latest.ckpt", rewritten this often, next to the
+    # numbered ones of SAVE_EVERY_N_STEPS (for machines that can be taken away: spot instances).
+    SAVE_LATEST_EVERY_N_STEPS = 0
     
 
     #losses

@@ -85,12 +85,17 @@ def parse_args():
                         help='Load model weights with strict=False (keeps new params random)')
     parser.add_argument('--calibrate', action='store_true',
                         help='Run memory calibration (worst-case batch) before training')
+    parser.add_argument('--num_gpus', type=int, default=None,
+                        help='Override Config.NUM_GPUS (one process per GPU; BATCH_SIZE and the window caps are per GPU)')
     return parser.parse_args()
 
 if __name__ == "__main__":
     args = parse_args()
     # Apply parameter overrides BEFORE importing run_trainer (which imports models)
     apply_param_overrides(args.param_file)
+    if args.num_gpus is not None:
+        Config.NUM_GPUS = int(args.num_gpus)
+        print(f"Overrode Config.NUM_GPUS = {Config.NUM_GPUS}")
     print(args)
     
     # Import run_trainer AFTER config overrides are applied
