@@ -206,6 +206,25 @@ That file pins the behavior the run had up to step 475k. To continue it with the
 
     python scripts/train.py --param_file configs/overhaul_l3_fixes.json --resume <step-475000 checkpoint>
 
+Three levels from scratch, **stacked** (`configs/overhaul_l3_stacked.json`, 184.0M parameters:
+4.2 / 57.5 / 122.3 per level; prepared 2026-11-28, not yet run). Every level reads one token per
+child, so a level is as wide as the code below it: codes of 4 / 2 / 2 vectors at widths
+128 / 512 / 1024 (code sizes 512 / 1024 / 2048). In `overhaul_l3_uniform.json` the top level keeps
+width 512 and reads a level-1 code as four tokens, which leaves its window of 32 tokens only 8
+children and makes one child, not C children, the point of no compression (measurement H5 of the
+paper branch). Relative to that config: windows [27, 16, 16], layers [8, 7, 4] (up and down),
+heads [4, 8, 16], `FF_DIM_RATIO` [4, 4, 3], `MIN_SEGMENT_LENGTH` [4, 2, 2] (= C: fewer than C
+children is the penalized case at every level), `TARGET_BOS_PROB` [0.148, 0.25, 0.25] (the default,
+C / L, would ask a level with a smaller code for longer units), per-document caps 304 / 128 / 48,
+and two switches that are off by default: `FF_ACTIVATION` "swiglu" (same weight count as the GELU
+block) and `MUON_NEURON_NORM` (NorMuon, the authors' update in `muon.normuon_update`).
+`BATCH_SIZE` 30, `MAX_SEQUENCES_PER_BATCH` [6440, 2100, 630] and `LR_DECAY_STEPS` 812000 (four
+passes at that batch) are estimates: run `--calibrate` and set them before training.
+
+    python scripts/train.py --param_file configs/overhaul_l3_stacked.json --calibrate
+
+Checks: `python tests/test_swiglu_normuon.py`.
+
 Start a new architecture from the 2.09M checkpoint (its EMA weights, matched by name):
 
     python scripts/ema_to_weights.py checkpoints/20261018-074944/epoch=1-step=2090000.ckpt init_2090k_ema.ckpt

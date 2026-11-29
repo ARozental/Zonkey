@@ -583,6 +583,44 @@ class EfficientLocalAttention(nn.Module):
         return output
         
 
+def ff_ratio(level: Optional[int] = None) -> float:
+    """Config.FF_DIM_RATIO of a level: one number for all levels, or a list with one entry per level."""
+    r = Config.FF_DIM_RATIO
+    if isinstance(r, (list, tuple)):
+        r = r[min(level or 0, len(r) - 1)]
+    return float(r)
+
+
+class SwiGLU(nn.Module):
+    """Gated feed-forward block: W_out(silu(W_a x) * W_b x). `hidden` is the width of the gate."""
+    def __init__(self, d_model: int, hidden: int, dropout: float = 0.0):
+        super().__init__()
+        self.w_in = nn.Linear(d_model, 2 * hidden)       # W_a and W_b in one projection
+        self.w_out = nn.Linear(hidden, d_model)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a, b = self.w_in(x).chunk(2, dim=-1)
+        return self.drop(self.w_out(self.drop(F.silu(a) * b)))
+
+
+def make_feed_forward(d_model: int, d_ff: int, dropout: float = 0.0) -> nn.Module:
+    """The feed-forward block of a layer for Config.FF_ACTIVATION. d_ff is the GELU block's hidden
+    size (ratio * d); the SwiGLU block takes 2/3 of it, which gives the same number of weights."""
+    kind = str(getattr(Config, "FF_ACTIVATION", "gelu")).lower()
+    if kind == "swiglu":
+        hidden = max(8, int(round(2 * d_ff / 3 / 8)) * 8)
+        return SwiGLU(d_model, hidden, dropout)
+    assert kind == "gelu", f"FF_ACTIVATION {kind!r}: expected 'gelu' or 'swiglu'"
+    return nn.Sequential(
+        nn.Linear(d_model, d_ff),
+        nn.GELU(),
+        nn.Dropout(dropout),
+        nn.Linear(d_ff, d_model),
+        nn.Dropout(dropout)
+    )
+
+
 class TransformerLayer(nn.Module):
     """Unified Transformer layer with conditional attention based on is_linear flag."""
     def __init__(self, d_model: int, n_heads: int, d_ff: int, dropout: float = 0.0, 
@@ -607,14 +645,8 @@ class TransformerLayer(nn.Module):
         self.norm1 = nn.LayerNorm(d_model)
         self.norm2 = nn.LayerNorm(d_model)
         
-        # Feedforward
-        self.ff = nn.Sequential(
-            nn.Linear(d_model, d_ff),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(d_ff, d_model),
-            nn.Dropout(dropout)
-        )
+        # Feedforward (Config.FF_ACTIVATION: the GELU block, or SwiGLU with the same weight count)
+        self.ff = make_feed_forward(d_model, int(d_ff), dropout)
     
     def encode(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
         """Encoder forward pass, with optional EoS computation."""

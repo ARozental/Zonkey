@@ -12,7 +12,11 @@ class Config:
     NUM_UPWARD_LAYERS = [10,10] #compressor
     NUM_DECOMPRESSOR_LAYERS = [2,2]
     NUM_DENOISER_LAYERS = [10,10]
-    FF_DIM_RATIO = 4
+    FF_DIM_RATIO = 4      # hidden size of a feed-forward block over its width; one number or one per level
+    # Feed-forward block of every Transformer layer. "gelu": Linear, GELU, Linear (hidden = ratio * d).
+    # "swiglu": W_out(silu(W_a x) * W_b x) with hidden = 2/3 * ratio * d (rounded to a multiple of
+    # 8), which has the same number of weights as the GELU block of that ratio.
+    FF_ACTIVATION = "gelu"
     GATED_ATTENTION = True
     POS = "sinusoidal" #"rope" or "sinusoidal" (sinusoidal is applied only to Q and K, not embeddings)
 
@@ -54,6 +58,12 @@ class Config:
     # Decoupled weight decay on the Muon (hidden-matrix) group only; scaled by the scheduled LR.
     # Without it Muon's fixed-size updates grew hidden matrices to 10-40x their init RMS by 885k.
     MUON_WEIGHT_DECAY = 0.01
+    # NorMuon (Li et al. 2025, arXiv:2510.05491), as in the authors' code (muon.normuon_update):
+    # after the orthogonalization every row of the update (one output neuron) is divided by the
+    # root of a running mean of its squares (MUON_NEURON_BETA2), and the update is rescaled to the
+    # norm it had, so MUON_LR, the momentum and the weight decay keep their meaning.
+    MUON_NEURON_NORM = False
+    MUON_NEURON_BETA2 = 0.95
     USE_OPTIMIZER_CHECKPOINT = True #use checkpoint when available to restore optimizer state
 
     # EMA of weights — generation samples from the EMA copy (much more coherent).
@@ -208,6 +218,19 @@ class Config:
     # COMPRESSION_VECTORS (target BOS prob = CV/MAX_SEQ_LENGTH, min length = CV); set
     # them explicitly for upper levels that use COMPRESSION_VECTORS = 1.
     TARGET_BOS_PROB = [None, None, None, None, None, None]
+    # The pressure on the boundary rate (average_bos_loss), weighted by COMPRESSION_PENALTY per level.
+    # "target": pulls the rate to TARGET_BOS_PROB (the H-Net ratio term; zero at the target).
+    # "price": COMPRESSION_PENALTY * rate, in loss units, no target.
+    # "relative_price": COMPRESSION_PENALTY * (the level's fixed-task reconstruction loss, detached)
+    # * rate, no target: a boundary costs a fixed multiple of what a unit's reconstruction costs
+    # now, so the pressure follows the loss down during training.
+    RATE_TERM = "target"
+    # The price of the two target-free modes comes in linearly over the first RATE_PRICE_RAMP_STEPS
+    # schedule steps (0: full from the start). At step 0 the reconstruction loss is tens of times
+    # what it is once units are reconstructed, so an unramped relative price presses hardest before
+    # a boundary can pay for itself. RATE_PRICE_SCALE is the current factor, set by the trainer.
+    RATE_PRICE_RAMP_STEPS = 0
+    RATE_PRICE_SCALE = 1.0
     MIN_SEGMENT_LENGTH = [None, None, None, None, None, None]
 
     # Cheap no-grad diagnostics logged as level_n/metric_* every N optimizer steps.

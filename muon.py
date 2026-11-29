@@ -41,6 +41,57 @@ def muon_update(grad, momentum, beta=0.95, ns_steps=5, nesterov=True):
     return update
 
 
+# ---------------------------------------------------------------------------------------------
+# NorMuon (Li et al. 2025, "NorMuon: Making Muon more efficient and scalable", arXiv:2510.05491).
+# normuon_update below is the function of that name from the authors' reference implementation,
+# https://github.com/zichongli5/NorMuon (normuon.py), which is itself derived from the same
+# KellerJordan/Muon file as this one. It is used under its license:
+#
+#   MIT License. Copyright (c) 2025 zichongli5
+#   Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+#   and associated documentation files (the "Software"), to deal in the Software without
+#   restriction, including without limitation the rights to use, copy, modify, merge, publish,
+#   distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+#   Software is furnished to do so, subject to the following conditions: The above copyright
+#   notice and this permission notice shall be included in all copies or substantial portions of
+#   the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+#   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+#   PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+#   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+#   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+#   IN THE SOFTWARE.
+#
+# What it adds to muon_update: every row of the orthogonalized update (one output neuron) is
+# divided by the root of a running mean of its squares, and the update is then rescaled to the
+# Frobenius norm it had before, so a step is as long as plain Muon's and the learning rate keeps
+# its meaning. (The paper's Algorithm 1 writes the rescaling as 0.2 lr sqrt(m n) / norm, an
+# Adam-like scale; the released code keeps the norm, and so do we.)
+def normuon_update(grad, momentum, second_momentum, beta=0.95, beta2=0.95, ns_steps=5, nesterov=True):
+    momentum.lerp_(grad, 1 - beta)
+    update = grad.lerp_(momentum, beta) if nesterov else momentum
+    original_shape = None
+    if update.ndim == 4:  # for the case of conv filters
+        original_shape = update.shape
+        update = update.reshape(update.size(0), -1)
+    update = zeropower_via_newtonschulz5(update, steps=ns_steps)
+    update = update.to(grad.dtype)
+
+    if original_shape is not None:
+        update = update.reshape(original_shape)
+    ################ NorMuon added ###################
+    vnorm = update.norm(dim=(-2,-1), keepdim=True)
+    v_mean = torch.mean(update * update, dim=-1, keepdim=True)
+    second_momentum.lerp_(v_mean, 1 - beta2)
+    step_size = 1 / second_momentum.sqrt().add_(1e-10)
+    update.mul_(step_size)
+    vnorm_new = update.norm(dim=(-2,-1), keepdim=True)
+    update.mul_(vnorm / (vnorm_new.add_(1e-10))) # This scaling keep the update norm the same as pre-normalization
+    ##################################################
+    update *= max(1, grad.size(-2) / grad.size(-1))**0.5
+    return update
+# ---------------------------------------------------------------------------------------------
+
+
 class Muon(torch.optim.Optimizer):
     """
     Muon - MomentUm Orthogonalized by Newton-schulz
@@ -237,7 +288,11 @@ class FastSingleDeviceMuonWithAuxAdam(torch.optim.Optimizer):
                 group["lr"] = group.get("lr", 0.02)
                 group["momentum"] = group.get("momentum", 0.95)
                 group["weight_decay"] = group.get("weight_decay", 0)
-                assert set(group.keys()) == set(["params", "lr", "momentum", "weight_decay", "use_muon"])
+                # NorMuon (off by default): normuon_update above; neuron_normalize is its batched form.
+                group["neuron_norm"] = bool(group.get("neuron_norm", False))
+                group["neuron_beta2"] = float(group.get("neuron_beta2", 0.95))
+                assert set(group.keys()) == set(["params", "lr", "momentum", "weight_decay", "use_muon",
+                                                 "neuron_norm", "neuron_beta2"])
             else:
                 group["lr"] = group.get("lr", 3e-4)
                 group["betas"] = group.get("betas", (0.9, 0.95))
@@ -245,6 +300,20 @@ class FastSingleDeviceMuonWithAuxAdam(torch.optim.Optimizer):
                 group["weight_decay"] = group.get("weight_decay", 0)
                 assert set(group.keys()) == set(["params", "lr", "betas", "eps", "weight_decay", "use_muon"])
         super().__init__(param_groups, dict())
+
+    @staticmethod
+    def neuron_normalize(U, v_list, beta2):
+        """The lines normuon_update adds to muon_update, for a stack U [k, m, n] of orthogonalized
+        updates (float32) and the k second-moment buffers [m, 1] of their matrices (updated in
+        place): same operations, same constants, same state as the reference function."""
+        vnorm = U.norm(dim=(-2, -1), keepdim=True)
+        v = torch.stack(v_list)                                           # [k, m, 1]
+        v.lerp_(torch.mean(U * U, dim=-1, keepdim=True), 1 - beta2)
+        for j, buf in enumerate(v_list):
+            buf.copy_(v[j])
+        U = U * (1 / v.sqrt().add_(1e-10))
+        vnorm_new = U.norm(dim=(-2, -1), keepdim=True)
+        return U * (vnorm / vnorm_new.add_(1e-10))
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -281,6 +350,15 @@ class FastSingleDeviceMuonWithAuxAdam(torch.optim.Optimizer):
                 for shape, idx in by_shape.items():
                     G = torch.stack([grads[i].reshape(shape[0], -1) for i in idx])
                     U = zeropower_via_newtonschulz5(G, steps=5)
+                    if group.get("neuron_norm", False):       # .get: groups restored from an older checkpoint have no such key
+                        assert len(shape) == 2, "NorMuon here is for weight matrices"
+                        v_list = []
+                        for i in idx:
+                            st = self.state[params[i]]
+                            if "second_momentum_buffer" not in st:
+                                st["second_momentum_buffer"] = torch.zeros_like(params[i][..., 0:1])
+                            v_list.append(st["second_momentum_buffer"])
+                        U = self.neuron_normalize(U.to(params[idx[0]].dtype), v_list, group.get("neuron_beta2", 0.95))
                     U *= max(1, G.size(-2) / G.size(-1)) ** 0.5
                     U = U.to(params[idx[0]].dtype)                    # foreach needs one dtype
                     for j, i in enumerate(idx):
@@ -326,7 +404,10 @@ class SingleDeviceMuonWithAuxAdam(torch.optim.Optimizer):
                 group["lr"] = group.get("lr", 0.02)
                 group["momentum"] = group.get("momentum", 0.95)
                 group["weight_decay"] = group.get("weight_decay", 0)
-                assert set(group.keys()) == set(["params", "lr", "momentum", "weight_decay", "use_muon"])
+                group["neuron_norm"] = bool(group.get("neuron_norm", False))        # NorMuon, see normuon_update
+                group["neuron_beta2"] = float(group.get("neuron_beta2", 0.95))
+                assert set(group.keys()) == set(["params", "lr", "momentum", "weight_decay", "use_muon",
+                                                 "neuron_norm", "neuron_beta2"])
             else:
                 # defaults
                 group["lr"] = group.get("lr", 3e-4)
@@ -353,7 +434,13 @@ class SingleDeviceMuonWithAuxAdam(torch.optim.Optimizer):
                     state = self.state[p]
                     if len(state) == 0:
                         state["momentum_buffer"] = torch.zeros_like(p)
-                    update = muon_update(p.grad, state["momentum_buffer"], beta=group["momentum"])
+                    if group.get("neuron_norm", False):
+                        if "second_momentum_buffer" not in state:
+                            state["second_momentum_buffer"] = torch.zeros_like(p[..., 0:1])
+                        update = normuon_update(p.grad, state["momentum_buffer"], state["second_momentum_buffer"],
+                                                beta=group["momentum"], beta2=group.get("neuron_beta2", 0.95))
+                    else:
+                        update = muon_update(p.grad, state["momentum_buffer"], beta=group["momentum"])
                     p.mul_(1 - group["lr"] * group["weight_decay"])
                     p.add_(update.reshape(p.shape), alpha=-group["lr"])
             else:

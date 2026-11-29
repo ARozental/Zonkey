@@ -372,6 +372,10 @@ class PlZonkey(pl.LightningModule):
 
         log_step = self._schedule_step()
         self._apply_level_freezing(log_step)
+        # The price on boundaries (RATE_TERM "price" / "relative_price") comes in linearly over the
+        # first RATE_PRICE_RAMP_STEPS steps of the schedule; the layers read Config.RATE_PRICE_SCALE.
+        ramp = int(getattr(Config, "RATE_PRICE_RAMP_STEPS", 0) or 0)
+        Config.RATE_PRICE_SCALE = min(1.0, log_step / ramp) if ramp > 0 else 1.0
         diag_every = int(getattr(Config, "DIAGNOSTICS_EVERY_N_STEPS", 0) or 0)
         diag = diag_every > 0 and log_step % diag_every == 0
         for layer in self.model.layers:
@@ -634,6 +638,7 @@ class PlZonkey(pl.LightningModule):
                         for n, p in self.model.named_parameters()}
             buckets = sorted({level_of[id(p)] for p in hidden_matrix_params + other_params}) if per_level else [None]
             param_groups, group_scales = [], []
+            neuron_norm = bool(getattr(Config, "MUON_NEURON_NORM", False))
             for lvl in buckets:
                 s = float(scales[lvl]) if per_level and lvl < len(scales) else 1.0
                 hm = [p for p in hidden_matrix_params if lvl is None or level_of[id(p)] == lvl]
@@ -643,6 +648,9 @@ class PlZonkey(pl.LightningModule):
                                             momentum=Config.MUON_MOMENTUM,
                                             weight_decay=float(getattr(Config, "MUON_WEIGHT_DECAY", 0.0)),
                                             use_muon=True))
+                    if neuron_norm:   # NorMuon (the single-device optimizers know these keys)
+                        param_groups[-1].update(neuron_norm=True,
+                                                neuron_beta2=float(getattr(Config, "MUON_NEURON_BETA2", 0.95)))
                     group_scales.append(s)
                 if ot:
                     param_groups.append(dict(params=ot, lr=Config.LEARNING_RATE * s,
@@ -652,6 +660,8 @@ class PlZonkey(pl.LightningModule):
             # Detect if we're in distributed training mode
             is_distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
             
+            if neuron_norm and is_distributed:
+                raise NotImplementedError("MUON_NEURON_NORM (NorMuon) is implemented in the single-device optimizers only")
             if is_distributed:
                 optimizer = MuonWithAuxAdam(param_groups)
             elif getattr(Config, "FAST_OPTIMIZER", True):

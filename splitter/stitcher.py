@@ -4,7 +4,7 @@ import torch.nn.functional as F
 import sys
 import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from models.transformer import TransformerEncoderLayer
+from models.transformer import TransformerEncoderLayer, ff_ratio
 from configs.default_config import Config
 from losses.reconstruction import calculate_reconstruction_loss, calculate_token_loss
 from utils.helper_functions import expected_l2_norm
@@ -32,7 +32,7 @@ class Stitcher(nn.Module):
             self.correction_linear = nn.Linear(self.d_model, self.d_model)
         # The cross-attention refinement of the overlap changed no decode of the 2.09M model
         # (exact reconstruction 0.896 with and without it); STITCHER_REFINE False drops it.
-        self.refiner = (TransformerEncoderLayer(d_model = self.d_model,n_heads = Config.NUM_HEADS[level],d_ff = self.d_model*Config.FF_DIM_RATIO)
+        self.refiner = (TransformerEncoderLayer(d_model = self.d_model,n_heads = Config.NUM_HEADS[level],d_ff = int(self.d_model*ff_ratio(level)))
                         if getattr(Config, "STITCHER_REFINE", True) and child_tokens == 1 else None)
         self.refiner_portion = nn.Parameter(torch.tensor([0.1],device=Config.DEVICE,requires_grad=True))
         self.proj = nn.Linear(self.d_model, self.d_model//4)

@@ -2,7 +2,7 @@ import contextlib
 import torch
 import torch.nn as nn
 from configs.default_config import Config
-from models.transformer import TransformerDecoder,TransformerEncoder,AutoregressiveDecoder
+from models.transformer import TransformerDecoder,TransformerEncoder,AutoregressiveDecoder,ff_ratio
 import models.transformer as _transformer
 from typing import Tuple, Optional
 import math
@@ -139,7 +139,7 @@ class ZonkeyLayer(nn.Module):
         self.compressor = TransformerEncoder(
             d_model = Config.D_MODEL[level],
             n_heads = Config.NUM_HEADS[level],
-            d_ff = Config.D_MODEL[level]*Config.FF_DIM_RATIO,
+            d_ff = int(Config.D_MODEL[level]*ff_ratio(level)),
             max_seq_len = Config.MAX_SEQ_LENGTHS[level]+Config.COMPRESSION_VECTORS[level]+1, 
             dropout = Config.DROPOUT,
             num_layers = Config.NUM_UPWARD_LAYERS[level]
@@ -176,7 +176,7 @@ class ZonkeyLayer(nn.Module):
         self.denoiser = TransformerEncoder(
             d_model = Config.D_MODEL[level],
             n_heads = Config.NUM_HEADS[level],
-            d_ff = Config.D_MODEL[level]*Config.FF_DIM_RATIO,
+            d_ff = int(Config.D_MODEL[level]*ff_ratio(level)),
             max_seq_len = self.max_seq_len + self.prompt_len,
             dropout = Config.DROPOUT,
             num_layers = Config.NUM_DENOISER_LAYERS[level]
@@ -190,7 +190,7 @@ class ZonkeyLayer(nn.Module):
         self.decompressor = TransformerDecoder(
             d_model = Config.D_MODEL[level],
             n_heads = Config.NUM_HEADS[level],
-            d_ff = Config.D_MODEL[level]*Config.FF_DIM_RATIO,
+            d_ff = int(Config.D_MODEL[level]*ff_ratio(level)),
             max_seq_len = self.max_seq_len + self.prompt_len,
             dropout = Config.DROPOUT,
             use_rezero = False,
@@ -2232,12 +2232,30 @@ class ZonkeyLayer(nn.Module):
         # at G = 1/N, unlike the old clamp which scored extra compression as "at target"
         # and then cheapened recon when BOS was high (the opposite Lagrangian).
         G = bos_per_position
-        G_sg = G.detach()  # (named F in the paper; F here would shadow torch.nn.functional)
-        N_ratio = 1.0 / max(float(wanted_bos_prob), Config.EPS)
-        ratio = (N_ratio / max(N_ratio - 1.0, Config.EPS)) * (
-            (N_ratio - 1.0) * G_sg * G + (1.0 - G_sg) * (1.0 - G)
-        )
-        losses["average_bos_loss"] = (ratio - 1.0).clamp_min(0.0) * Config.COMPRESSION_PENALTY[self.level]
+        rate_term = str(getattr(Config, "RATE_TERM", "target")).lower()
+        if rate_term == "target":
+            G_sg = G.detach()  # (named F in the paper; F here would shadow torch.nn.functional)
+            N_ratio = 1.0 / max(float(wanted_bos_prob), Config.EPS)
+            ratio = (N_ratio / max(N_ratio - 1.0, Config.EPS)) * (
+                (N_ratio - 1.0) * G_sg * G + (1.0 - G_sg) * (1.0 - G)
+            )
+            losses["average_bos_loss"] = (ratio - 1.0).clamp_min(0.0) * Config.COMPRESSION_PENALTY[self.level]
+        else:
+            # A price on boundaries and no target (TARGET_BOS_PROB is not read): every unit of
+            # boundary rate costs COMPRESSION_PENALTY. "price": in loss units. "relative_price":
+            # times this level's own reconstruction loss (the fixed-task one of loss/progress,
+            # detached), so the price shrinks with the loss as the model learns and the number is
+            # dimensionless. That is the pressure the code had until 2026-09-01, when the quality
+            # losses were multiplied by (rate + 0.1) / (C/L + 0.1).
+            assert rate_term in ("price", "relative_price"), f"RATE_TERM {rate_term!r}: expected 'target', 'price' or 'relative_price'"
+            price = float(Config.COMPRESSION_PENALTY[self.level]) * float(getattr(Config, "RATE_PRICE_SCALE", 1.0))
+            if rate_term == "relative_price":
+                ref = losses.get("metric_progress_clean_reconstruction_loss", losses.get("clean_reconstruction_loss"))
+                ref = ref if torch.is_tensor(ref) else ref.tensor
+                ref = ref.detach().float().mean()
+                losses["metric_rate_price"] = price * ref
+                price = price * ref
+            losses["average_bos_loss"] = price * G
 
         losses["patch_loss"] = patch_loss*10
         losses["short_sentence_loss"] = short_sentence_loss*10

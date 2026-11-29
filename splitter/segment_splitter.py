@@ -7,7 +7,7 @@ import sys
 import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import models.transformer as transformer
-from models.transformer import TransformerEncoder, EfficientLocalAttention
+from models.transformer import TransformerEncoder, EfficientLocalAttention, ff_ratio
 from utils.helper_functions import inverse_sigmoid
 
 from configs.default_config import Config
@@ -22,7 +22,7 @@ class LinearEncoder(nn.Module):
         self.transformer = TransformerEncoder(
             d_model=d_model,
             n_heads=Config.NUM_HEADS[level],
-            d_ff=d_model * Config.FF_DIM_RATIO,
+            d_ff=int(d_model * ff_ratio(level)),
             max_seq_len=Config.MAX_DOC_LENGTHS[level] * child_tokens(level),
             dropout=Config.DROPOUT,
             num_layers=1,
