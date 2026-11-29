@@ -1,6 +1,6 @@
 #!/bin/bash
-# Prepare a fresh Linux GPU machine for training (UNTESTED on such a machine as of 2026-11-29:
-# written from the environment of the PC run; check each step the first time).
+# Prepare a fresh Linux GPU machine for training. Not yet tested on such a machine: check each step
+# the first time.
 #
 #   scripts/cloud/setup.sh            run from the repository, with python3 >= 3.11 and the NVIDIA driver present
 #

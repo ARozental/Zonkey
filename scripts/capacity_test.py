@@ -18,7 +18,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
-    ap.add_argument("--trained_with", default="configs/single_gpu_config.json",
+    ap.add_argument("--trained_with", default="configs/overhaul_l3_stacked_ar.json",
                     help="config json the checkpoint was trained with (defaults + this file)")
     ap.add_argument("--batches", type=int, default=120, help="training batches whose codes are sampled")
     args = ap.parse_args()

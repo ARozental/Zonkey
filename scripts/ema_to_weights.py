@@ -19,7 +19,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
     ap.add_argument("out")
-    ap.add_argument("--trained_with", default="configs/single_gpu_config.json",
+    ap.add_argument("--trained_with", default="configs/overhaul_l3_stacked_ar.json",
                     help="config json the checkpoint was trained with (defaults + this file)")
     ap.add_argument("--keep_schedule", action="store_true", help="continue the old LR schedule step")
     args = ap.parse_args()

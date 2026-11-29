@@ -166,12 +166,35 @@ def test_neuron_norm_trains_and_keeps_its_state():
     opt3.step()
 
 
+# The settings these tests start from: a three-level training configuration, before _stacked_config
+# shrinks it to a model a CPU can train.
+_BASE = dict(
+    NUM_DECOMPRESSOR_LAYERS=[1, 1, 1], NUM_SPLITTER_LAYERS=[1, 1, 1], LEARNING_RATE=0.0001, MUON_LR=0.002,
+    MUON_WEIGHT_DECAY=0.01, LR_SCHEDULE='exponential', WARMUP_STEPS=2000, RESUME_WARMUP_STEPS=500,
+    LR_DECAY_STEPS=640000, MIN_LR_RATIO=0.1, USE_MUON=True, POS='sinusoidal', EPS=1e-07,
+    COVERAGE_WEIGHT=[0.02, 0.02, 0.02], SAVE_EVERY_N_STEPS=5000, PRINT_EVERY_N_STEPS=5000, MAX_EPOCHS=4,
+    COMPRESSION_PENALTY=[0.01, 0.01, 0.01], GRAD_CLIP_VAL=1.0, DRIFTING_NUM_RANDOM=[128, 32, 32],
+    MLM_WEIGHT=[1.0, 1.0, 1.0], DIRTY_MLM_WEIGHT=[1.0, 1.0, 1.0],
+    DIRTY_RECONSTRUCTION_WEIGHT=[2.0, 2.0, 2.0], CLEAN_RECONSTRUCTION_WEIGHT=[2.0, 2.0, 2.0],
+    NOISE_STEP_SIZE=[0.05, 0.05, 0.05], NOISE_LAST_STEP_SIZE=[0.05, 0.05, 0.05],
+    NUM_FAKE_NEGATIVES=[8, 0, 0], INTERFACE_CONSISTENCY_WEIGHT=[0.0, 1.0, 1.0],
+    EXISTS_WEIGHT=[0.5, 0.5, 0.5], LEVEL_LOSS_WEIGHT=[1, 1, 1], FLOW_VELOCITY_WEIGHT=[1.0, 1.0, 1.0],
+    CLEAN_NOISE_T_RANGE=[0.0001, 0.03], CLEAN_NOISE_EXACT_FRACTION=0.25, CLEAN_NEIGHBOR_FRACTION=0.5,
+    CLEAN_NEIGHBOR_MAX_STEP=0.4, DETACH_GENERATIVE_TARGETS=True, IDENTIFIABILITY_GATE=True,
+    SHARE_TOTAL_FLOOR=0.5, BOUNDARY_HEAD_READS_DRAFT=[True, True, True], ONE_LEVEL_GRADIENTS=False,
+    PARALLEL_DRAFT=True, DIAGNOSTICS_EVERY_N_STEPS=250, EMPTY_CACHE_EVERY_N_STEPS=50,
+    GRADIENT_CHECKPOINT_SCOPE='stack_layers', GRAD_ACCUMULATION_STEPS=1, PRECISION='32-true',
+    STITCHER=True, STITCHER_REFINE=False, STITCHER_SEQUENCE_LOSS=False, STITCHER_NULL_LOSSES=False,
+    MLM_LOSSES=True, MLM_ALT_PASSES=2, MLM_ALT_FRACTION=0.25, FM_PASS=False, DIRTY_TRUE_CODE_PROB=0.5,
+    DIRTY_SELF_COND_PROB=0.5, DIRTY_FLOW_LOSS=True, FAST_OPTIMIZER=True, STACK_BF16=False,
+    SAMPLER=['ode', 'renoise', 'renoise'], SAMPLE_STEPS=[30, 400, 400], SPLITTER_WINDOW_SIZE=[16, 16, 16],
+    BETA=[2.5, 3.2, 3.2], NUM_WORKERS=12, DDMM_PATH_WEIGHT=[0.15, 0.15, 0.15], MISSED_BOUNDARY=0.01,
+)
+
+
 def _stacked_config():
-    import json
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for k, v in json.load(open(os.path.join(root, "configs", "overhaul_l3_uniform.json"))).items():
-        if k.upper() in dir(Config) and k.upper() not in ("DEVICE", "TB_WRITER"):
-            setattr(Config, k.upper(), v)
+    for k, v in _BASE.items():
+        setattr(Config, k, list(v) if isinstance(v, list) else v)     # a fresh list per call
     Config.DEVICE = "cpu"
     Config.COMPILE_TRANSFORMER_STACKS = False
     Config.AGENT_LEVELS = 3

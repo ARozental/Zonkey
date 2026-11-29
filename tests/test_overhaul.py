@@ -1,4 +1,4 @@
-"""CPU checks for the overhaul's new pieces: tokens per child, per-child normalization, splitter
+"""CPU checks of the hierarchy: tokens per child, per-child normalization, splitter
 boundaries only at child starts, the alignment assembly, per-level LR groups, hard negatives per child,
 losses reaching one level down only.
 

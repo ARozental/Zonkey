@@ -1,4 +1,4 @@
-"""The metrics behind the overhaul's results (scripts/evaluate.py, ar_baseline.py, capacity_test.py).
+"""The metrics used by scripts/evaluate.py, ar_baseline.py and capacity_test.py.
 
 Word rate: the share of generated words (letter runs of >= 2 letters, lowercased) that are real
 words, i.e. letter runs seen at least twice in the first 1024 chars of 20k training documents; also

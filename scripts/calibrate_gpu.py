@@ -3,7 +3,7 @@ for several batch sizes and with gradient checkpointing on and off. The numbers 
 MAX_SEQUENCES_PER_BATCH and USE_GRADIENT_CHECKPOINTING of a config for several GPUs (Config.NUM_GPUS:
 both are per GPU there).
 
-    python scripts/calibrate_gpu.py --param_file configs/overhaul_l3_stacked_ar_g7e.json \
+    python scripts/calibrate_gpu.py --param_file configs/overhaul_l3_stacked_ar.json \
         --batch 8 15 30 --checkpointing on off --checkpoint <a trained .ckpt> --gpus 8
 
 Every setting runs in its own process (clean memory, its own compilation). The window caps are

@@ -191,8 +191,8 @@ python scripts/train.py --param_file configs/overhaul_l3_stacked_ar.json
 - Every 5,000 steps the trainer prints samples: text decoded from the codes of each level, text
   generated from noise at each level, and continuations written by the next-code predictor.
 
-[configs/default_config.py](configs/default_config.py) documents every switch, and a JSON file
-overrides it. The other files in `configs/` belong to earlier runs.
+[configs/default_config.py](configs/default_config.py) documents every switch, and the JSON file
+overrides it.
 
 **Several GPUs.** `--num_gpus N` starts one process per GPU; the batch size and the window caps
 are then per GPU. Gradients are averaged with one all-reduce per step instead of torch's
@@ -221,10 +221,9 @@ splitter/stitcher.py          the Stitcher: merges overlapping decoded windows
 losses/reconstruction.py      reconstruction losses, for characters and for codes
 data/wiki_chars.py            Wikipedia as characters
 muon.py                       Muon and NorMuon for the weight matrices, Adam for the rest
-configs/                      default_config.py and the run configurations
+configs/                      default_config.py and the run configuration
 scripts/                      train.py, evaluate.py, calibrate_gpu.py, baselines, cloud/
 tests/                        CPU checks of each mechanism
-OVERHAUL.md                   engineering notes: the switches and what each run showed
 ```
 
 ## Citation
