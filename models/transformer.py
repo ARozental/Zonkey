@@ -248,6 +248,7 @@ class ProbabilisticAttention(nn.Module):
         self, 
         x: torch.Tensor, 
         existence_probs: Optional[torch.Tensor] = None,
+        causal: bool = False,
     ) -> Tuple[torch.Tensor]:
         """
         Apply multi-head attention with optional KV caching.
@@ -256,6 +257,10 @@ class ProbabilisticAttention(nn.Module):
         Args:
             x: Input tensor of shape (batch_size, seq_len, d_model)
             existence_probs: Optional existence probabilities             
+            causal: strictly left to right (the AR pass, Config.AR_WEIGHT): a query sees itself
+                and earlier keys only. existence_probs is then read as real / not real
+                (positions at 0 are neither read nor written); the soft scaling of later keys
+                has nothing to act on.
         Returns:
             output
         """
@@ -272,7 +277,13 @@ class ProbabilisticAttention(nn.Module):
                 
         # Construct efficient mask for SDPA if existence_probs provided
         attn_bias = None
-        if existence_probs is not None:
+        if causal:
+            attn_bias = torch.full((seq_len, seq_len), float('-inf'), device=x.device, dtype=Q.dtype).triu(1)
+            attn_bias = attn_bias.unsqueeze(0).expand(batch_size, seq_len, seq_len)
+            if existence_probs is not None:
+                attn_bias = attn_bias.masked_fill(~(existence_probs > 0).unsqueeze(1), float('-inf'))
+            attn_bias = attn_bias.unsqueeze(1)
+        elif existence_probs is not None:
             # exist_probs shape: (B, T)
             # Work in log space for numerical stability
             log_exist = torch.log(existence_probs.clamp(min=1e-20))
@@ -648,14 +659,19 @@ class TransformerLayer(nn.Module):
         # Feedforward (Config.FF_ACTIVATION: the GELU block, or SwiGLU with the same weight count)
         self.ff = make_feed_forward(d_model, int(d_ff), dropout)
     
-    def encode(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
-        """Encoder forward pass, with optional EoS computation."""
+    def encode(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False,
+               causal: bool = False) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
+        """Encoder forward pass, with optional EoS computation. causal: the same layer read
+        strictly left to right (ProbabilisticAttention only)."""
         residual = x
         x = self.norm1(x)
         
         if is_linear:
+            assert not causal, "causal is not implemented for the linear attention"
             mask = existence_probs.bool() if is_linear else None
             attn_out = self.self_attn(x, mask=mask)
+        elif causal:
+            attn_out = self.self_attn(x, existence_probs=existence_probs, causal=True)
         else:
             attn_out = self.self_attn(x, existence_probs=existence_probs)
 
@@ -782,7 +798,8 @@ class Transformer(nn.Module):
             nn.init.normal_(layer.ff[3].weight, mean=0, std=layer_scale * 0.01)
             nn.init.zeros_(layer.ff[3].bias)
     
-    def encode(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def encode(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None,
+               causal: bool = False) -> torch.Tensor:
         """
         Encode method - matches TransformerEncoder behavior exactly.
         
@@ -790,6 +807,7 @@ class Transformer(nn.Module):
             x: Input tensor
             existence_probs: Either float probabilities (normal mode) or boolean mask (linear mode)
             is_linear: If True, uses linear attention and treats existence_probs as boolean mask
+            causal: the same weights read strictly left to right (the AR pass)
         """
         with _stack_precision():
             if noise_level is None:
@@ -797,10 +815,11 @@ class Transformer(nn.Module):
                 for i, layer in enumerate(self.layers):
                     if ckpt:
                         existence_probs, x = torch.utils.checkpoint.checkpoint(
-                            layer.encode, x, existence_probs, is_linear, use_reentrant=False)
+                            layer.encode, x, existence_probs, is_linear, causal, use_reentrant=False)
                     else:
-                        existence_probs, x = layer.encode(x, existence_probs, is_linear=is_linear)
+                        existence_probs, x = layer.encode(x, existence_probs, is_linear=is_linear, causal=causal)
             else:
+                assert not causal, "causal is not implemented together with noise_level"
                 i=0
                 while i < len(self.layers)-1:
                     existence_probs, layer_out_clean = self.layers[i].encode(x, existence_probs, is_linear=is_linear)
@@ -812,9 +831,10 @@ class Transformer(nn.Module):
             x = self.last_layer_norm(x)
         return x.float()
     
-    def forward(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None,
+                causal: bool = False) -> torch.Tensor:
         """Forward method - matches Transformer behavior exactly."""
-        return self.encode(x, existence_probs, is_linear=is_linear, noise_level=noise_level)
+        return self.encode(x, existence_probs, is_linear=is_linear, noise_level=noise_level, causal=causal)
 
     def decode(self, x: torch.Tensor) -> torch.Tensor:
         """Decode method - matches TransformerDecoder behavior exactly."""
@@ -938,8 +958,9 @@ class TransformerEncoder(Transformer):
         super().__init__(d_model, n_heads, d_ff, max_seq_len, dropout, num_layers, 
                         window_size, compute_eos_fn, use_rezero=use_rezero, init_scale=init_scale)
     
-    def forward(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None) -> torch.Tensor:
-        return self.encode(x, existence_probs,is_linear=is_linear,noise_level=noise_level)
+    def forward(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None,
+                causal: bool = False) -> torch.Tensor:
+        return self.encode(x, existence_probs,is_linear=is_linear,noise_level=noise_level, causal=causal)
 
 class TransformerDecoder(Transformer):
     """Backward compatible TransformerDecoder using unified Transformer."""

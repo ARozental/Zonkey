@@ -19,6 +19,21 @@ import torch.distributed as dist
 # without training anything (avg_bos_prob is .detach()'d).
 METRIC_LOSS_KEYS = frozenset({"avg_bos_prob"})
 
+# Terms added on top of a level's mean (the autoregressive losses, Config.AR_WEIGHT): they are
+# divided by the number of the level's other terms, the coefficient a term inside the mean has,
+# but do not enter the mean's count, and they are left out of loss/progress. So every other
+# term keeps exactly the weight it has without them, and loss/progress of a run with them is
+# the same sum as in a run without.
+EXTRA_LOSS_PREFIXES = ("ar_",)
+
+
+def _eager_stacks():
+    """Inside this block compiled modules run uncompiled. For generation loops that feed the
+    stacks a new sequence length at every step: each length would be compiled on its own and
+    count against the recompile limit the training graphs share."""
+    stance = getattr(torch.compiler, "set_stance", None)
+    return stance("force_eager") if stance is not None else contextlib.nullcontext()
+
 
 def _as_loss_tensor(value):
     if isinstance(value, torch.Tensor):
@@ -37,17 +52,19 @@ def aggregate_leveled_losses(leveled_losses):
     level_totals = []
     weights = getattr(Config, "LEVEL_LOSS_WEIGHT", None)
     for l, losses in enumerate(leveled_losses):
-        vals = []
+        vals, extra = [], []
         for name, value in losses.items():
             if name in METRIC_LOSS_KEYS or name.startswith("metric_"):
                 continue
             t = _as_loss_tensor(value)
             if t is not None:
-                vals.append(t)
+                (extra if name.startswith(EXTRA_LOSS_PREFIXES) else vals).append(t)
         if not vals:
             level_totals.append(None)
             continue
         lvl = torch.stack(vals).mean()
+        if extra:
+            lvl = lvl + torch.stack(extra).sum() / len(vals)
         if weights is not None and l < len(weights):
             lvl = lvl * weights[l]
         level_totals.append(lvl)
@@ -70,7 +87,7 @@ def aggregate_progress(leveled_losses):
     for l, losses in enumerate(leveled_losses):
         vals = []
         for name, value in losses.items():
-            if name in METRIC_LOSS_KEYS or name.startswith("metric_"):
+            if name in METRIC_LOSS_KEYS or name.startswith("metric_") or name.startswith(EXTRA_LOSS_PREFIXES):
                 continue
             t = _as_loss_tensor(losses.get("metric_progress_" + name, value))
             if t is not None:
@@ -376,6 +393,11 @@ class PlZonkey(pl.LightningModule):
         # first RATE_PRICE_RAMP_STEPS steps of the schedule; the layers read Config.RATE_PRICE_SCALE.
         ramp = int(getattr(Config, "RATE_PRICE_RAMP_STEPS", 0) or 0)
         Config.RATE_PRICE_SCALE = min(1.0, log_step / ramp) if ramp > 0 else 1.0
+        # The AR terms: off until AR_RAMP_START, then linearly in over AR_RAMP_STEPS.
+        ar_start = int(getattr(Config, "AR_RAMP_START", 0) or 0)
+        ar_ramp = int(getattr(Config, "AR_RAMP_STEPS", 0) or 0)
+        Config.AR_SCALE = (min(1.0, max(0.0, (log_step - ar_start) / ar_ramp)) if ar_ramp > 0
+                           else (1.0 if log_step >= ar_start else 0.0))
         diag_every = int(getattr(Config, "DIAGNOSTICS_EVERY_N_STEPS", 0) or 0)
         diag = diag_every > 0 and log_step % diag_every == 0
         for layer in self.model.layers:
@@ -587,6 +609,29 @@ class PlZonkey(pl.LightningModule):
                                 level, num_diffusion_steps=None, noise_level=1.0,
                                 existance_cutoff=0.1, lower_t=0.0, use_self_cond=False)
 
+                    # AR pass (Config.AR_WEIGHT): continue the start of the batch's first document.
+                    # A failure here is printed, not raised: a sample print must not end a run.
+                    for level in range(1, len(self.model.layers)):
+                        if getattr(self.model.layers[level], "ar_weight", 0.0) <= 0:
+                            continue
+                        try:
+                            kids = leveled_compressed[level - 1][0]          # this level's children in doc 0
+                            n_real = int((kids.abs().sum(-1) > 0).sum().item())
+                            n_prompt = min(n_real, 8 if level == 1 else 4)
+                            n_new = 32 if level == 1 else 12
+                            with _eager_stacks():
+                                print(f"AR level {level}: the prompt, {n_prompt} real children, decoded: ")
+                                self.model.ar_generate_sequence_from_level_N(level, num_children=0, prompt=kids[:n_prompt])
+                                print(f"AR level {level}: the real text after it ({n_new} children), decoded: ")
+                                self.model.ar_generate_sequence_from_level_N(
+                                    level, num_children=0, prompt=kids[n_prompt:min(n_real, n_prompt + n_new)])
+                                print(f"AR level {level}: the AR continuation of the prompt ({n_new} children, no sampling noise): ")
+                                self.model.ar_generate_sequence_from_level_N(level, num_children=n_new, prompt=kids[:n_prompt])
+                                print(f"AR level {level}: from the start of a document ({n_new} children, no sampling noise): ")
+                                self.model.ar_generate_sequence_from_level_N(level, num_children=n_new, prompt=None)
+                        except Exception:
+                            import traceback
+                            print(f"AR level {level}: the sample print failed:\n{traceback.format_exc()}")
 
                     # Clean up generation artifacts to free GPU memory
                     del sample_indices, sample_embeddings, normalized, cosine_sim_matrix, mask
@@ -829,9 +874,18 @@ class Zonkey(nn.Module):
         self.print_char_sequence(doc[:100])
         return doc
 
-    def ar_generate_sequence_from_level_N(self, N, existance_cutoff=0.1):
-        initial_seq, existence_mask, is_real_inferred_final = self.layers[N].ar_generate()
-        doc = initial_seq.squeeze(0)[0:existence_mask.bool().sum().item(), :]
+    @torch.no_grad()
+    def ar_generate_sequence_from_level_N(self, N, num_children=24, prompt=None, existance_cutoff=0.1,
+                                          feedback="recompress", max_chars=400):
+        """Text from level N's AR pass (Config.AR_WEIGHT): continue `prompt` ([n, D] child codes
+        of level N in document order; None starts a document) by num_children children
+        (ZonkeyLayer.ar_generate), then decode the new children down to characters the ordinary
+        way, every level at t=0. With num_children = 0 the prompt itself is decoded. Prints the
+        text and returns the character vectors."""
+        doc = self.layers[N].ar_generate(num_children, prompt=prompt, feedback=feedback) if num_children > 0 else prompt
+        if doc is None or doc.shape[0] == 0:
+            print("")
+            return None
         level = N
         while level > 0:
             level -= 1
@@ -842,7 +896,7 @@ class Zonkey(nn.Module):
                 existance_cutoff=existance_cutoff
             )
             doc = self.assemble(level, seq, existence_mask, is_real_inferred).squeeze(0)
-        self.print_char_sequence(doc[:100])
+        self.print_char_sequence(doc[:max_chars])
         return doc
 
     def forward(self, batch):

@@ -35,6 +35,14 @@ def _mark_batch_dynamic(*tensors):
             torch._dynamo.maybe_mark_dynamic(t, 0)
 
 
+def _level_value(name: str, level: int, default=0.0):
+    """Entry `level` of a per-level Config list, or `default` when unset."""
+    values = getattr(Config, name, None)
+    if values is None or level < 0 or level >= len(values) or values[level] is None:
+        return default
+    return values[level]
+
+
 @contextlib.contextmanager
 def _frozen_parameters(module: nn.Module):
     """Temporarily stop gradients into `module`'s parameters (not into its inputs)."""
@@ -173,11 +181,24 @@ class ZonkeyLayer(nn.Module):
         # the same length for decoding and for MLM-style inputs (_mlm_denoiser_prefix).
         self.prompt_len = Config.COMPRESSION_VECTORS[level] + PROMPT_EXTRA_TOKENS
         self.ones = torch.ones(1, self.prompt_len, device=Config.DEVICE)
+        # AR pass (Config.AR_WEIGHT, levels >= 1): the denoiser also reads a document's whole
+        # sequence of child codes left to right, so its position table covers that length.
+        self.ar_weight = float(_level_value("AR_WEIGHT", level, 0.0) or 0.0) if level > 0 else 0.0
+        denoiser_len = self.max_seq_len
+        if self.ar_weight > 0:
+            denoiser_len = max(denoiser_len, int(Config.MAX_DOC_LENGTHS[level]))
+        # "This code was predicted by the AR pass of the level above": stands in the time slot
+        # when this level decodes such a code (AR_RECONSTRUCTION_WEIGHT of the level above).
+        # Built only then, so every other configuration keeps its parameter list.
+        upper_ar = (level + 1 < Config.AGENT_LEVELS
+                    and float(_level_value("AR_WEIGHT", level + 1, 0.0) or 0.0) > 0
+                    and float(_level_value("AR_RECONSTRUCTION_WEIGHT", level + 1, 0.0) or 0.0) > 0)
+        self.ar_time_token = nn.Parameter(torch.zeros(d_model), requires_grad=True) if upper_ar else None
         self.denoiser = TransformerEncoder(
             d_model = Config.D_MODEL[level],
             n_heads = Config.NUM_HEADS[level],
             d_ff = int(Config.D_MODEL[level]*ff_ratio(level)),
-            max_seq_len = self.max_seq_len + self.prompt_len,
+            max_seq_len = denoiser_len + self.prompt_len,
             dropout = Config.DROPOUT,
             num_layers = Config.NUM_DENOISER_LAYERS[level]
             )
@@ -457,7 +478,8 @@ class ZonkeyLayer(nn.Module):
     
     def compressed_to_denoised(self, compressed: torch.Tensor, noise_level: torch.Tensor,
                                self_cond: Optional[torch.Tensor] = None,
-                               self_cond_keep: Optional[torch.Tensor] = None) -> torch.Tensor:
+                               self_cond_keep: Optional[torch.Tensor] = None,
+                               time_token: Optional[torch.Tensor] = None) -> torch.Tensor:
         batch_size = compressed.shape[0]
         # Explicit flow-time conditioning (no cosine inference; t is always known under FM).
         if not torch.is_tensor(noise_level):
@@ -465,6 +487,13 @@ class ZonkeyLayer(nn.Module):
         elif noise_level.dim() == 0:
             noise_level = noise_level.expand(batch_size)
         time_vec = self.time_embedding(noise_level).to(compressed.dtype)
+        if time_token is not None:
+            # A learned offset on the time embedding (self.ar_time_token): the code is not a point
+            # on the noise path but a prediction of the level above's AR pass. The vector starts
+            # at zero, so the decode starts as the ordinary one for this noise level (callers pass
+            # t=0) and learns what "this comes from AR" should change. The embedding is detached:
+            # this path teaches the offset, not the shared time embedding.
+            time_vec = time_vec.detach() + time_token.to(compressed.dtype).view(1, -1)
 
         # Self-conditioning token: the model's previous x1 estimate (flattened compressed
         # space) projected to one prompt token; learned null token when no estimate exists.
@@ -1267,8 +1296,13 @@ class ZonkeyLayer(nn.Module):
         position_weights: torch.Tensor,
         bank: Optional[dict] = None,
         displaced: Optional[torch.Tensor] = None,
+        from_ar: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, dict]:
         """Make this level's predicted child codes decode like the real child codes.
+
+        from_ar: the predicted codes come from the AR pass (calculate_ar_losses). The level
+        below then decodes them with its ar_time_token in the time slot; the decode of the true
+        code (the teacher) is the ordinary one at t=0. Everything else is the same rule.
 
         One hop only: level n's predicted child codes are decoded by level n-1 exactly as
         generation decodes them (t=0), and the decode is scored with level n-1's OWN
@@ -1342,18 +1376,19 @@ class ZonkeyLayer(nn.Module):
                     metrics["metric_interface_p" + suffix] = p[m].mean().detach()
                     metrics["metric_interface_right_pick" + suffix] = right_pick[m].mean().detach()
 
+        ar_token = lower.ar_time_token if from_ar else None
         with torch.no_grad():
             teacher_sequence, teacher_real = lower.compressed_to_denoised(target, t0, self_cond=None)
         # Parent term (C4a, C4b): the child is frozen, so this gradient reaches only this level.
         with _frozen_parameters(lower):
-            student_sequence, student_real = lower.compressed_to_denoised(predicted, t0, self_cond=None)
+            student_sequence, student_real = lower.compressed_to_denoised(predicted, t0, self_cond=None, time_token=ar_token)
         # Child term: the child learns to read this level's actual near-misses as the true
         # child, but only on slots where this level picked the right content, so it is never
         # taught to read one text's code as another text. This level is detached here. At 185k
         # 97% of the children L0 misread were such near-misses (the parent's prediction was
         # closest to the right code, ~1.5 deg away), and L0 was far more fragile along these
         # directions than along random ones (word acc 0.65 vs 0.98 at 1 deg).
-        child_sequence, child_real = lower.compressed_to_denoised(predicted.detach(), t0, self_cond=None)
+        child_sequence, child_real = lower.compressed_to_denoised(predicted.detach(), t0, self_cond=None, time_token=ar_token)
 
         # Content weight: the teacher's existence on the positions generation keeps.
         keep = (teacher_real > 0.1).to(teacher_real.dtype)
@@ -1460,6 +1495,180 @@ class ZonkeyLayer(nn.Module):
         return (ce * w * p[:, None]).sum() / content_weight.sum().clamp_min(Config.EPS)
 
     
+    @torch.no_grad()
+    def _guesses_per_child(self, guess: torch.Tensor, has_guess: torch.Tensor, original_position: torch.Tensor,
+                           docs: int, T: int, G: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The context guesses regrouped per document position: unit vectors [docs * T, G, D] and
+        their availability [docs * T, G]. A child is a slot of every window that covers it, so
+        several windows may have guessed it; the first G (in window order) are kept. Fixed
+        shapes throughout (a sort, no boolean indexing); guesses without a document position
+        land in a spare row that is dropped."""
+        W, L, D = guess.shape
+        n = W * L
+        dev = guess.device
+        d_idx = original_position[..., 0].reshape(n).long()
+        p_idx = original_position[..., 1].reshape(n).long()
+        ok = has_guess.reshape(n).bool() & (p_idx >= 0) & (p_idx < T) & (d_idx >= 0) & (d_idx < docs)
+        spare = docs * T
+        key = torch.where(ok, d_idx * T + p_idx, torch.full_like(p_idx, spare))
+        key_s, order = torch.sort(key, stable=True)
+        idx = torch.arange(n, device=dev)
+        first = torch.ones(n, dtype=torch.bool, device=dev)
+        first[1:] = key_s[1:] != key_s[:-1]
+        rank = idx - torch.cummax(torch.where(first, idx, torch.zeros_like(idx)), dim=0).values
+        keep = (key_s < spare) & (rank < G)
+        rows = torch.where(keep, key_s, torch.full_like(key_s, spare))
+        cols = torch.where(keep, rank, torch.zeros_like(rank))
+        codes = torch.zeros(spare + 1, G, D, device=dev, dtype=torch.float32)
+        has = torch.zeros(spare + 1, G, dtype=torch.bool, device=dev)
+        codes[rows, cols] = F.normalize(guess.reshape(n, D).float(), p=2, dim=-1)[order]
+        has[rows, cols] = keep
+        has[spare] = False
+        return codes[:spare], has[:spare]
+
+    @torch._dynamo.disable
+    def calculate_ar_losses(self, doc_sequences: torch.Tensor, is_real_doc: torch.Tensor, child_ids: torch.Tensor,
+                            bank: dict, extra_negatives: Optional[dict], original_position: torch.Tensor):
+        """Autoregressive next-child prediction (Config.AR_WEIGHT; levels >= 1, k = 1).
+
+        The denoiser, behind the prefix of the masked prediction ([time 0, null self-condition,
+        CLS x CV]) and without the decompressor, reads each document's whole sequence of child
+        codes strictly left to right (same weights, causal attention). The output at the
+        position before child j is the prediction of child j: child 0 from the prefix alone,
+        child j from children 0..j-1. Every real child is predicted exactly once, so every
+        child carries the same weight however many windows contain it.
+
+        Loss: cross-entropy with the reconstruction's logit 2 * atanh(cos) of the true code
+        (detached) against detached negatives: AR_RANDOM_NEGATIVES codes drawn from the bank
+        (this batch's real child codes and the child level's queue; one draw for all rows), the
+        MINED_NEGATIVES_K bank codes nearest to the prediction, and up to AR_GUESS_NEGATIVES
+        context guesses of that child. A bank code with the target's content id is never a
+        negative, so the positive is not its own negative and a repeated word is not penalized.
+        The gradient reaches the denoiser and, through the input, the codes read as context.
+
+        With AR_RECONSTRUCTION_WEIGHT the level below also decodes a sample of the predictions
+        (calculate_interface_consistency_loss, from_ar): see there.
+
+        Returns (ar_loss, ar_reconstruction_sequence_loss, ar_reconstruction_existence_loss,
+        metrics), all unweighted.
+        """
+        docs, T, D = doc_sequences.shape
+        real = is_real_doc.bool() & (child_ids >= 0)
+        zero = doc_sequences.new_zeros(())
+        if not bool(real.any()):
+            return zero, zero, zero, {}
+        children = self.norm_tokens(doc_sequences)          # the scale the windows hold
+        prefix = self._mlm_denoiser_prefix(docs, children.dtype)
+        P = prefix.shape[1]
+        x = torch.cat([prefix, children], dim=1)
+        existence = torch.cat([torch.ones(docs, P, device=x.device, dtype=children.dtype),
+                               is_real_doc.to(children.dtype)], dim=1)
+        _mark_batch_dynamic(x, existence)
+        out = self.denoiser(x, existence, causal=True)
+        pred = self.norm_tokens(out[:, P - 1:P - 1 + T])    # slot j: child j, from the prefix and children < j
+
+        N = docs * T
+        pred_n = F.normalize(pred.reshape(N, D).float(), p=2, dim=-1)
+        valid = real.reshape(N)
+        with torch.no_grad():
+            tgt_n = F.normalize(doc_sequences.detach().reshape(N, D).float(), p=2, dim=-1)
+            tgt_ids = torch.where(real, child_ids, torch.full_like(child_ids, -1))
+            bank_codes, bank_ids = bank["codes"], bank["ids"]
+        pos = (pred_n * tgt_n).sum(-1, keepdim=True)
+        # Column 0 is the positive and is always "available": a row without a real child then
+        # scores 0 with a zero gradient (a row of -inf would turn into NaN in the backward).
+        cols, avail = [pos], [torch.ones(N, 1, dtype=torch.bool, device=pos.device)]
+        n_random = 0
+        R = int(getattr(Config, "AR_RANDOM_NEGATIVES", 64))
+        if R > 0 and bank_codes.shape[0] > 0:
+            with torch.no_grad():
+                draw = torch.randint(0, bank_codes.shape[0], (R,), device=pos.device)
+                draw_ids = bank_ids[draw]
+                draw_ok = (draw_ids[None, :] >= 0) & (draw_ids[None, :] != tgt_ids.reshape(N, 1)) & valid[:, None]
+            cols.append(pred_n @ bank_codes[draw].t())
+            avail.append(draw_ok)
+            n_random = R
+        if int(getattr(Config, "MINED_NEGATIVES_K", 0)) > 0 and bank_codes.shape[0] > 0:
+            mined = self._extra_negative_sims(pred, valid.reshape(docs, T).to(pred.dtype),
+                                              {"bank": bank_codes, "bank_ids": bank_ids, "target_ids": tgt_ids})
+            if mined is not None:
+                mined = mined.reshape(N, -1).float()
+                cols.append(mined)
+                avail.append(mined > -1.0)                    # -1 marks "none" there
+        guess_at = None
+        G = int(getattr(Config, "AR_GUESS_NEGATIVES", 3))
+        guess_w = float(getattr(Config, "AR_GUESS_WEIGHT", 1.0))
+        if G > 0 and guess_w > 0 and extra_negatives is not None and extra_negatives.get("guess") is not None:
+            g_codes, g_has = self._guesses_per_child(extra_negatives["guess"], extra_negatives["has_guess"],
+                                                     original_position, docs, T, G)
+            guess_at = sum(c.shape[1] for c in cols)
+            cols.append((pred_n[:, None, :] * g_codes).sum(-1))
+            avail.append(g_has & valid[:, None])
+        cos = torch.cat(cols, dim=1)
+        ok = torch.cat(avail, dim=1)
+        raw = 2 * torch.atanh(cos.clamp(-1 + 1e-6, 1 - 1e-6))
+        logits = raw
+        if guess_at is not None and guess_w != 1.0:
+            shift = torch.zeros(cos.shape[1], device=cos.device, dtype=raw.dtype)
+            shift[guess_at:guess_at + G] = math.log(guess_w)
+            logits = raw + shift
+        logits = logits.masked_fill(~ok, float("-inf"))
+        ce = torch.logsumexp(logits, dim=-1) - logits[:, 0]
+        n_valid = valid.sum().clamp_min(1)
+        ar_loss = (ce * valid.to(ce.dtype)).sum() / n_valid
+
+        metrics = {}
+        with torch.no_grad():
+            vf = valid.to(ce.dtype)
+            probs = torch.softmax(logits, dim=-1)
+            metrics["metric_ar_p"] = (probs[:, 0] * vf).sum() / n_valid
+            metrics["metric_ar_top1"] = ((logits.argmax(-1) == 0).to(ce.dtype) * vf).sum() / n_valid
+            angle = torch.rad2deg(torch.acos(pos[:, 0].clamp(-1.0, 1.0)))
+            metrics["metric_ar_angle"] = (angle * vf).sum() / n_valid
+            if n_random > 0:
+                # The fixed task: the true code against the random real codes only.
+                fixed = raw[:, :1 + n_random].masked_fill(~ok[:, :1 + n_random], float("-inf"))
+                metrics["metric_ar_fixed_ce"] = ((torch.logsumexp(fixed, -1) - fixed[:, 0]) * vf).sum() / n_valid
+            if guess_at is not None:
+                g_ok = ok[:, guess_at:guess_at + G]
+                has_any = g_ok.any(-1)
+                n_g = has_any.sum().clamp_min(1)
+                pair = torch.cat([raw[:, :1], raw[:, guess_at:guess_at + G].masked_fill(~g_ok, float("-inf"))], dim=1)
+                # True code against its guesses only: log 2 with one guess when the prediction
+                # cannot tell them apart.
+                metrics["metric_ar_guess_ce"] = ((torch.logsumexp(pair, -1) - pair[:, 0]) * has_any.to(ce.dtype)).sum() / n_g
+                metrics["metric_ar_beats_guess"] = ((pair.argmax(-1) == 0) & has_any).to(ce.dtype).sum() / n_g
+                metrics["metric_ar_guess_share"] = has_any.to(ce.dtype).sum() / n_valid
+            # Copying: the prediction is closer to the child just read than to the true one.
+            prev_n = torch.roll(tgt_n.reshape(docs, T, D), shifts=1, dims=1)
+            has_prev = real.clone()
+            has_prev[:, 0] = False
+            has_prev[:, 1:] &= real[:, :-1]
+            prev_cos = (pred_n.reshape(docs, T, D) * prev_n).sum(-1)
+            hp = has_prev.to(ce.dtype)
+            metrics["metric_ar_copy"] = ((prev_cos > pos.reshape(docs, T)).to(ce.dtype) * hp).sum() / hp.sum().clamp_min(1)
+
+        rec_sequence, rec_existence = zero, zero
+        lower = self.previous_layer
+        if (float(self._level_setting("AR_RECONSTRUCTION_WEIGHT", 0.0) or 0.0) > 0
+                and getattr(lower, "ar_time_token", None) is not None):
+            rec_sequence, rec_existence, rec_metrics = self.calculate_interface_consistency_loss(
+                pred, children, valid.reshape(docs, T).to(pred.dtype),
+                bank={"codes": bank_codes, "ids": bank_ids, "target_ids": tgt_ids}, displaced=None, from_ar=True)
+            renamed = {"metric_interface_p": "metric_ar_bank_p", "metric_interface_right_pick": "metric_ar_right_pick",
+                       "metric_child_char_acc": "metric_ar_child_char_acc", "metric_child_word_acc": "metric_ar_child_word_acc",
+                       "metric_child_cos": "metric_ar_child_cos",
+                       "progress_interface_sequence_loss": "metric_ar_reconstruction_unweighted"}
+            for old, new in renamed.items():
+                if old in rec_metrics:
+                    metrics[new] = rec_metrics[old]
+        # The ramp (Config.AR_SCALE, set by the trainer) is applied here, outside the compiled
+        # graph: a value that changes every step must not become a guard of a compiled frame.
+        scale = float(getattr(Config, "AR_SCALE", 1.0))
+        metrics["metric_ar_loss_unweighted"] = ar_loss.detach()
+        metrics["metric_ar_scale"] = ar_loss.detach().new_tensor(scale)
+        return ar_loss * scale, rec_sequence * scale, rec_existence * scale, metrics
+
     def calculate_mlm_loss(
         self,
         input_sequence,
@@ -1796,8 +2005,17 @@ class ZonkeyLayer(nn.Module):
             if int(getattr(Config, "MLM_ALT_PASSES", 2)) > 0:
                 guess, has_guess = self._mlm_alternatives(input_sequence, is_real_inferred, splitter_existence_share)
                 extra_negatives.update(guess=guess, has_guess=has_guess)
+            ar_extra = extra_negatives          # the guesses, whether or not the reconstruction uses them
             if int(getattr(Config, "MINED_NEGATIVES_K", 0)) <= 0 and "guess" not in extra_negatives:
                 extra_negatives = None
+
+        # Autoregressive next-child prediction over each document's whole child sequence
+        # (Config.AR_WEIGHT). After the bank and the context guesses above, which it reuses.
+        ar_out = None
+        if self.ar_weight > 0 and bank is not None:
+            assert self.k == 1, "AR_WEIGHT needs one token per child at this level"
+            ar_out = self.calculate_ar_losses(doc_sequences, is_real_doc_position_boolean, child_ids,
+                                              bank, ar_extra, original_position)
 
         # === Pass 1: structural anchor at t=0 (clean) ===
         # Trains the decode-at-t=0 regime (the ODE's final step, and how a parent's
@@ -2054,6 +2272,16 @@ class ZonkeyLayer(nn.Module):
             interface_weight = Config.INTERFACE_CONSISTENCY_WEIGHT[self.level]
             losses["interface_sequence_loss"] = interface_sequence_loss * interface_weight
             losses["interface_existence_loss"] = interface_existence_loss * interface_weight
+        if ar_out is not None:
+            # "ar_*" terms: added on top of the level's mean and left out of loss/progress
+            # (models/zonkey.py, EXTRA_LOSS_PREFIXES).
+            ar_loss, ar_rec_sequence, ar_rec_existence, ar_metrics = ar_out
+            losses["ar_loss"] = ar_loss * self.ar_weight
+            ar_rec_weight = float(self._level_setting("AR_RECONSTRUCTION_WEIGHT", 0.0) or 0.0)
+            if ar_rec_weight > 0:
+                losses["ar_reconstruction_loss"] = ar_rec_sequence * ar_rec_weight
+                losses["ar_existence_loss"] = ar_rec_existence * ar_rec_weight
+            losses.update(ar_metrics)
 
         # loss/progress (PlZonkey): the same sum as loss/total, with the terms whose difficulty
         # or weight rises as the model improves replaced by a fixed-task version, logged here as
@@ -2440,25 +2668,46 @@ class ZonkeyLayer(nn.Module):
         return denoised, existence_mask, is_real_inferred_final
 
     @torch.no_grad()
-    def ar_generate(self, max_length=None, existance_cutoff=0.1):
-        if max_length is None:
-            max_length = Config.MAX_SEQ_LENGTHS[self.level]
+    def ar_generate(self, num_children: int, prompt: Optional[torch.Tensor] = None,
+                    feedback: str = "recompress") -> torch.Tensor:
+        """Continue a sequence of child codes with the AR pass (Config.AR_WEIGHT).
 
-        device = Config.DEVICE
+        prompt: [n, D] child codes of this level (codes of the level below) in document order;
+        None or empty starts a document. At each step the denoiser reads
+        [time 0, null self-condition, CLS x CV; the children so far] strictly left to right, as
+        in training: it has no code of its own unit in the prompt, only the children before the
+        one it predicts, and its last output is the prediction of the next child.
 
-        # Start with a random normalized vector as seed
-        seed = torch.randn(1, 1, self.d_model, device=device)
-        seed = F.normalize(seed, p=2, dim=-1) * self.dim_norm
+        feedback "recompress": the level below decodes the prediction with its ar_time_token in
+        the time slot and compresses that decode again; this code, of the kind the AR pass read
+        in training, is appended and returned. "raw": the prediction itself is appended.
 
-        generated = seed
-        for _ in range(max_length - 1):
-            output = self.ar_decoder(generated)
-            output = F.normalize(output, p=2, dim=-1) * self.dim_norm
-            next_vec = output[:, -1:, :]
-            generated = torch.cat([generated, next_vec], dim=1)
-
-        bos_probability = self.compute_bos_probability(generated)
-        is_real_inferred = self.bos_probs_to_inferred_real_position(bos_probability)
-        existence_mask = (is_real_inferred > existance_cutoff).float()
-
-        return generated, existence_mask, is_real_inferred
+        Deterministic (no sampling noise yet). Returns the new children [num_children, D]."""
+        assert self.level > 0 and self.k == 1, "the AR pass exists at levels >= 1 with one token per child"
+        lower = self.previous_layer
+        dev = self.null_self_cond.device
+        D = self.d_model
+        if prompt is None or prompt.shape[0] == 0:
+            ctx = torch.zeros(0, D, device=dev)
+        else:
+            ctx = self.norm_tokens(prompt.reshape(1, -1, D).to(dev).float())[0]
+        room = int(Config.MAX_DOC_LENGTHS[self.level]) - ctx.shape[0]
+        num_children = max(0, min(int(num_children), room))
+        prefix = self._mlm_denoiser_prefix(1, ctx.dtype)
+        t0 = torch.zeros(1, device=dev)
+        new = []
+        for _ in range(num_children):
+            x = torch.cat([prefix, ctx.unsqueeze(0)], dim=1)
+            existence = torch.ones(1, x.shape[1], device=dev, dtype=x.dtype)
+            pred = self.norm_tokens(self.denoiser(x, existence, causal=True)[:, -1:, :])     # [1, 1, D]
+            if feedback == "recompress":
+                low = self._reshape_as_lower_compressed(pred.reshape(1, D))
+                seq, real = lower.compressed_to_denoised(low, t0, self_cond=None,
+                                                         time_token=getattr(lower, "ar_time_token", None))
+                nxt = self.norm_tokens(lower.compress(seq, real).reshape(1, 1, D))
+            else:
+                assert feedback == "raw", f"feedback {feedback!r}: expected 'recompress' or 'raw'"
+                nxt = pred
+            ctx = torch.cat([ctx, nxt[0]], dim=0)
+            new.append(nxt[0])
+        return torch.cat(new, dim=0) if new else ctx[:0]

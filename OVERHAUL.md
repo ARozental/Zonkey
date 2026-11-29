@@ -264,3 +264,40 @@ Word rate = share of generated words that occur in a vocabulary of real words (`
 real text scores ~0.93 (all words) / 0.90 (words of 4+ letters).
 
 Tests (CPU): `tests/test_overhaul.py`, `tests/test_fast_optimizer.py` and the existing ones.
+
+## Autoregressive next-child prediction (2026-11-28, `AR_WEIGHT`, off by default)
+
+Run config: `configs/overhaul_l3_stacked_ar.json` (the stacked config plus the five `AR_*` keys).
+
+- The AR pass (levels >= 1, one token per child): the denoiser, behind the prefix of the masked
+  prediction and without the decompressor, reads each document's whole sequence of child codes
+  strictly left to right (`causal=True` in `ProbabilisticAttention`: same weights, a causal mask)
+  and predicts every child from the ones before it; child 0 comes from the prefix alone. One
+  prediction per child. Its position table is as long as a document of children.
+- `ar_loss`: cross-entropy with the reconstruction's logit against the true code (detached) and
+  detached negatives: `AR_RANDOM_NEGATIVES` codes drawn from the child-code bank, the
+  `MINED_NEGATIVES_K` bank codes nearest to the prediction, up to `AR_GUESS_NEGATIVES` context
+  guesses of that child. Codes with the target's content id are never negatives.
+- `ar_reconstruction_loss`, `ar_existence_loss` (`AR_RECONSTRUCTION_WEIGHT`): the level below
+  decodes `INTERFACE_CONSISTENCY_SAMPLES` of the predictions with its learned `ar_time_token` added
+  to the t=0 time embedding (it starts at zero, so the decode starts as the ordinary clean one;
+  it gets gradient only from predictions whose nearest real code is the true child), scored by the interface loss's rule (weighted by the probability the prediction
+  gives the true child; the level below learns only where the nearest real code is the true one).
+- The three terms are added on top of the level's mean and are not in `loss/progress`
+  (`EXTRA_LOSS_PREFIXES` in `models/zonkey.py`), so that curve is the same sum as without them.
+- Logged per level: `metric_ar_p`, `metric_ar_top1`, `metric_ar_angle` (degrees to the true code),
+  `metric_ar_fixed_ce` (true code against the random codes only), `metric_ar_guess_ce` (against
+  its guesses only; log 2 = cannot tell them apart), `metric_ar_beats_guess`, `metric_ar_copy`,
+  and from the decoded sample `metric_ar_right_pick`, `metric_ar_child_word_acc` (level 1).
+- `AR_RAMP_START` / `AR_RAMP_STEPS`: the AR terms are off until the first and come in linearly
+  over the second (the run of 2026-11-28 23:00 uses 2000 / 2000, AR weight 0.5, guess weight 0.25:
+  with AR at weight 1 from step 0 the upper levels were 250-300 steps behind at step 1,200 and the
+  guess negatives were already harder than the true code at level 1). `metric_ar_loss_unweighted`
+  is the AR loss before weight and ramp.
+- Generation: `ZonkeyLayer.ar_generate(num_children, prompt)` continues a sequence of child codes
+  with the AR pass. Each prediction is decoded by the level below (with its `ar_time_token`) and
+  compressed again, and that code is fed back; `Zonkey.ar_generate_sequence_from_level_N` then
+  decodes the new children to text. There is no sampling noise yet, so it is deterministic. The
+  trainer's sample print shows, per level with the pass: the prompt, the real text after it, the
+  AR continuation, and a document started from nothing.
+- Tests: `tests/test_ar.py`.

@@ -214,6 +214,35 @@ class Config:
     # content-free draft whose norm grew with position (9.5k -> 22k at L0).
     PARALLEL_DRAFT = True
 
+    # Autoregressive next-child prediction (levels >= 1 with one token per child; 0 = off, and
+    # then nothing below is built or computed). The denoiser, behind the prefix of the masked
+    # prediction, reads a document's whole sequence of child codes strictly left to right and
+    # predicts every child from the ones before it: one prediction per child, scored against
+    # the true code (detached) by a contrastive loss with the reconstruction's logit. Negatives,
+    # all detached: AR_RANDOM_NEGATIVES real codes drawn from the child-code bank, the
+    # MINED_NEGATIVES_K real codes nearest to the prediction, and up to AR_GUESS_NEGATIVES
+    # context guesses of that child (one per window that guessed it). AR_GUESS_WEIGHT w in
+    # (0, 1] adds log(w) to the guesses' logits (0 removes them). The terms are added on top
+    # of the level's mean and are not part of loss/progress (models/zonkey.py).
+    AR_WEIGHT = [0.0, 0.0, 0.0]
+    AR_RANDOM_NEGATIVES = 64
+    AR_GUESS_NEGATIVES = 3
+    AR_GUESS_WEIGHT = 1.0
+    # The level below decodes INTERFACE_CONSISTENCY_SAMPLES of the predicted codes with a
+    # learned token in the time slot ("this code comes from the AR pass") and is scored like
+    # the interface loss: the term that reaches the AR pass is weighted by the probability the
+    # prediction gives the true child, the term that teaches the level below is taken only
+    # where the prediction's nearest real code is the true child.
+    AR_RECONSTRUCTION_WEIGHT = [0.0, 0.0, 0.0]
+    # The AR terms stay off for the first AR_RAMP_START steps of the schedule and then come in
+    # linearly over AR_RAMP_STEPS (0 and 0: full from the first step). Before the level below can
+    # encode, the AR pass predicts codes that are about to change, and that only slows the upper
+    # levels down (run 20261128-215216). AR_SCALE is the current factor, set by the trainer; it
+    # is applied inside calculate_ar_losses, which runs outside the compiled graph.
+    AR_RAMP_START = 0
+    AR_RAMP_STEPS = 0
+    AR_SCALE = 1.0
+
     # Segment-length targets per level. None keeps the old coupling to
     # COMPRESSION_VECTORS (target BOS prob = CV/MAX_SEQ_LENGTH, min length = CV); set
     # them explicitly for upper levels that use COMPRESSION_VECTORS = 1.
