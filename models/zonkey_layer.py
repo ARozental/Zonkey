@@ -2497,6 +2497,10 @@ class ZonkeyLayer(nn.Module):
         # Config.ONE_LEVEL_GRADIENTS: the existence of the codes passed up, from the BOS classifier
         # run again on a detached copy of the input (training_forward compresses with it), so the
         # level above trains this level's splitter and compressor but nothing below them.
+        # In principle this needs no second pass: one forward, with the gradient of the level above
+        # stopped at this level's input. PyTorch cannot express that (a gradient stopped for some
+        # losses and not for others on the same graph): https://github.com/pytorch/pytorch/issues/175165
+        # So the cost is one more Compressor pass and one more classifier pass at this level.
         upward_is_real = None
         if (bool(getattr(Config, "ONE_LEVEL_GRADIENTS", True)) and 0 < self.level < Config.AGENT_LEVELS - 1
                 and not mlm_only and input_sequence.requires_grad and torch.is_grad_enabled()):

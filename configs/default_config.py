@@ -333,7 +333,9 @@ class Config:
     # of level 0). A level that has a level below and one above computes the codes it passes up a
     # second time, from a detached copy of its input (one more compressor pass and one more
     # splitter-classifier pass); its own losses reach the level below through the first. Same
-    # values, same gradients into the level itself. False: every loss reaches every level below.
+    # values, same gradients into the level itself. The second pass is a workaround, not part of
+    # the method: PyTorch cannot stop a gradient for some losses only on one graph
+    # (https://github.com/pytorch/pytorch/issues/175165). False: every loss reaches every level below.
     ONE_LEVEL_GRADIENTS = True
 
     # ---- Speed (same method) ----
