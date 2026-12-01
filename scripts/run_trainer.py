@@ -14,6 +14,7 @@ from utils.helper_functions import make_trainer_config, make_tb_writer
 import json
 
 from models.zonkey import PlZonkey
+from models.transformer import open_new_attention_gates
 from data.wiki_chars import create_dataloader
 
 
@@ -67,6 +68,10 @@ def run_training(args):
             loadable = {k: v for k, v in state_dict.items() if k in own_state and tuple(v.shape) == tuple(own_state[k].shape)}
             skipped = sorted(k for k in state_dict if k in own_state and k not in loadable)
             incompatible = model.load_state_dict(loadable, strict=False)
+            # A gate the checkpoint's layer did not have starts open, not random.
+            opened = open_new_attention_gates(model, incompatible.missing_keys, loadable.keys())
+            if opened:
+                print(f"Attention gates new to loaded layers, started open: {opened} tensors")
             if checkpoint.get("ema_state") is not None and model.use_ema:
                 model.load_ema_state(checkpoint["ema_state"])
             # Lightning restarts global_step at 0 on a weights-only resume: continue the LR

@@ -173,8 +173,15 @@
         true,
         true
     ],
-    "ONE_LEVEL_GRADIENTS": false,
+    "ONE_LEVEL_GRADIENTS": true,
     "PARALLEL_DRAFT": true,
+    "DECOMPRESSOR_ENCODER": true,
+    "EXISTENCE_PER_LAYER": true,
+    "EXISTS_LAYER_WEIGHT": [
+        1.0,
+        1.0,
+        1.0
+    ],
     "DIAGNOSTICS_EVERY_N_STEPS": 250,
     "EMPTY_CACHE_EVERY_N_STEPS": 50,
     "USE_GRADIENT_CHECKPOINTING": true,

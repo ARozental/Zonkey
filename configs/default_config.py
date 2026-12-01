@@ -232,6 +232,26 @@ class Config:
     # normalized to dim_norm. The old 27-step self-feeding unroll produced a
     # content-free draft whose norm grew with position (9.5k -> 22k at L0).
     PARALLEL_DRAFT = True
+    # True: the Decompressor is an encoder stack like the Compressor and the Denoiser (same
+    # layer and attention, NUM_DECOMPRESSOR_LAYERS of them) over [prompt; learned queries]. The
+    # prompt (time, self-condition, code) is read by every position and reads only itself, so
+    # the queries cannot change it; the queries read the prompt and each other in both
+    # directions. False: one causal decoder layer (a query reads the prompt and earlier queries),
+    # as every run so far. A checkpoint trained with the other setting loads (the tensors have
+    # the same names; the encoder layer adds the attention gate) but has to re-learn the draft.
+    DECOMPRESSOR_ENCODER = False
+    # True: in the decode pass the existence the Denoiser's Probabilistic Attention works with is
+    # read again after every layer, from that layer's output, the way the final estimate is read
+    # from the last one (same head, the stack's final norm, plus the draft where
+    # BOUNDARY_HEAD_READS_DRAFT). False: the draft's estimate serves all layers. The masked
+    # prediction and the AR pass are unchanged: their existence is data, not an estimate.
+    EXISTENCE_PER_LAYER = False
+    # With EXISTENCE_PER_LAYER, per level: the existence loss on the estimates the layers
+    # attended with (the draft's and the one after every layer but the last, averaged), as a
+    # multiple of EXISTS_WEIGHT. Logged as level_k/layer_<pass>_bos_loss; trained, but left out
+    # of loss/progress and of the level's mean like the AR terms. 0: those estimates get no loss
+    # of their own (the draft's had none in the runs so far). None: 1.0.
+    EXISTS_LAYER_WEIGHT = None
 
     # Autoregressive next-child prediction (levels >= 1 with one token per child; 0 = off, and
     # then nothing below is built or computed). The denoiser, behind the prefix of the masked

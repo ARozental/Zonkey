@@ -208,17 +208,39 @@ class ZonkeyLayer(nn.Module):
         self.beta_dist = Beta(self.alpha, self.beta)
         self.noise_step_size = torch.tensor(Config.NOISE_STEP_SIZE[self.level],device=Config.DEVICE,requires_grad=False)
         self.noise_last_step_size = torch.tensor(Config.NOISE_LAST_STEP_SIZE[self.level],device=Config.DEVICE,requires_grad=False) 
-        self.decompressor = TransformerDecoder(
-            d_model = Config.D_MODEL[level],
-            n_heads = Config.NUM_HEADS[level],
-            d_ff = int(Config.D_MODEL[level]*ff_ratio(level)),
-            max_seq_len = self.max_seq_len + self.prompt_len,
-            dropout = Config.DROPOUT,
-            use_rezero = False,
-            decoder = True,
-            init_scale = 0.5,
-            num_layers = Config.NUM_DECOMPRESSOR_LAYERS[level]
-            )
+        # Config.DECOMPRESSOR_ENCODER: the Decompressor is an encoder stack like the Compressor
+        # and the Denoiser (same layer, same attention). It reads [prompt; learned queries] with
+        # the prompt walled off (isolated_prefix): every query reads the prompt and every other
+        # query, nothing reaches the prompt. Off: the causal decoder layer of the runs so far.
+        self.decompressor_encoder = bool(getattr(Config, "DECOMPRESSOR_ENCODER", False))
+        if self.decompressor_encoder:
+            if not getattr(Config, "PARALLEL_DRAFT", False):
+                raise ValueError("DECOMPRESSOR_ENCODER needs PARALLEL_DRAFT (the encoder has no self-feeding unroll)")
+            self.decompressor = TransformerEncoder(
+                d_model = Config.D_MODEL[level],
+                n_heads = Config.NUM_HEADS[level],
+                d_ff = int(Config.D_MODEL[level]*ff_ratio(level)),
+                max_seq_len = self.max_seq_len + self.prompt_len,
+                dropout = Config.DROPOUT,
+                num_layers = Config.NUM_DECOMPRESSOR_LAYERS[level]
+                )
+        else:
+            self.decompressor = TransformerDecoder(
+                d_model = Config.D_MODEL[level],
+                n_heads = Config.NUM_HEADS[level],
+                d_ff = int(Config.D_MODEL[level]*ff_ratio(level)),
+                max_seq_len = self.max_seq_len + self.prompt_len,
+                dropout = Config.DROPOUT,
+                use_rezero = False,
+                decoder = True,
+                init_scale = 0.5,
+                num_layers = Config.NUM_DECOMPRESSOR_LAYERS[level]
+                )
+        # Config.EXISTENCE_PER_LAYER: in the decode pass the existence the Denoiser attends with
+        # is read again after every layer (_existence_after_layer); the estimates between the
+        # layers carry the existence loss at EXISTS_LAYER_WEIGHT times EXISTS_WEIGHT.
+        self.existence_per_layer = bool(getattr(Config, "EXISTENCE_PER_LAYER", False))
+        self.exists_layer_weight = float(_level_value("EXISTS_LAYER_WEIGHT", level, 1.0))
         self.ar_decoder = AutoregressiveDecoder(decompressor=self.decompressor, denoiser=self.denoiser) #no new weights here
         # Learned inputs of the parallel draft (Config.PARALLEL_DRAFT): one per output
         # position, at the scale of every other sequence vector (norm ~ dim_norm).
@@ -476,10 +498,26 @@ class ZonkeyLayer(nn.Module):
     def compute_bos_probability_logits(self, vectors: torch.Tensor) -> torch.Tensor:
         return self.bos_layer(vectors).squeeze(-1)+Config.EOS_TARGET_BIAS[self.level]
     
+    def _existence_after_layer(self, x: torch.Tensor, draft: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Config.EXISTENCE_PER_LAYER: the existence the next Denoiser layer attends with, read
+        from this layer's output x [B, prompt + L, D] the way the final estimate is read from the
+        last layer's: the stack's final norm, the per-child norm, plus the draft where
+        BOUNDARY_HEAD_READS_DRAFT, through the same head. Returns [B, L]. float32 whatever
+        precision the stack runs in (the cumulative product needs it)."""
+        ctx = torch.autocast("cuda", enabled=False) if x.is_cuda else contextlib.nullcontext()
+        with ctx:
+            seq = self.norm_tokens(self.denoiser.last_layer_norm(x[:, self.prompt_len:, :].float()))
+            head_in = seq if draft is None else seq + draft.float()
+            return self.bos_probs_to_inferred_real_position(self.compute_bos_probability(head_in))
+
     def compressed_to_denoised(self, compressed: torch.Tensor, noise_level: torch.Tensor,
                                self_cond: Optional[torch.Tensor] = None,
                                self_cond_keep: Optional[torch.Tensor] = None,
-                               time_token: Optional[torch.Tensor] = None) -> torch.Tensor:
+                               time_token: Optional[torch.Tensor] = None,
+                               return_layer_existence: bool = False) -> torch.Tensor:
+        # return_layer_existence (Config.EXISTENCE_PER_LAYER): a third value, the existence
+        # estimates the Denoiser's layers attended with, [B, L] each: the draft's first, then the
+        # one read after every layer but the last (the last layer's is the returned estimate).
         batch_size = compressed.shape[0]
         # Explicit flow-time conditioning (no cosine inference; t is always known under FM).
         if not torch.is_tensor(noise_level):
@@ -521,7 +559,11 @@ class ZonkeyLayer(nn.Module):
             # Through __call__ (forward is decode) so a compiled decompressor is used (PlZonkey).
             draft_in = torch.cat([prompt, queries], dim=1)
             _mark_batch_dynamic(draft_in)
-            drafted = self.decompressor(draft_in)[:, prompt_len:, :]
+            if self.decompressor_encoder:
+                # No existence yet (it is read from this draft): every query counts fully.
+                drafted = self.decompressor(draft_in, None, isolated_prefix=prompt_len)[:, prompt_len:, :]
+            else:
+                drafted = self.decompressor(draft_in)[:, prompt_len:, :]
             vectors = F.normalize(drafted, p=2, dim=-1) * self.dim_norm
         else:
             # Legacy 27-step self-feeding unroll (kept so old checkpoints decode as trained).
@@ -537,7 +579,15 @@ class ZonkeyLayer(nn.Module):
             is_real_inferred
         ], dim=1)
         _mark_batch_dynamic(decompressed, cum_not_eos_expanded)
-        denoised = self.denoiser(decompressed, cum_not_eos_expanded)
+        reads_draft = self._level_setting("BOUNDARY_HEAD_READS_DRAFT", False)
+        layer_existence = None
+        if self.existence_per_layer:
+            denoised, later = self.denoiser(decompressed, cum_not_eos_expanded,
+                                            existence_fn=self._existence_after_layer,
+                                            existence_args=(vectors,) if reads_draft else ())
+            layer_existence = [is_real_inferred] + [e[:, prompt_len:] for e in later]
+        else:
+            denoised = self.denoiser(decompressed, cum_not_eos_expanded)
         denoised = denoised[:, prompt_len:, :]
         denoised = self.norm_tokens(denoised)
         # BOUNDARY_HEAD_READS_DRAFT: the head reads the output plus the draft. Above level 0 the
@@ -546,9 +596,11 @@ class ZonkeyLayer(nn.Module):
         # on the draft finds the unit's end in 98% of windows, on the output in 24%, and the
         # head on the output stayed at a constant hazard for the whole run). Off: old
         # checkpoints decode as they were trained.
-        head_in = denoised + vectors if self._level_setting("BOUNDARY_HEAD_READS_DRAFT", False) else denoised
+        head_in = denoised + vectors if reads_draft else denoised
         dbos_probability = self.compute_bos_probability(head_in)
         is_real_inferred = self.bos_probs_to_inferred_real_position(dbos_probability)
+        if return_layer_existence:
+            return denoised, is_real_inferred, layer_existence
         return denoised, is_real_inferred
 
 
@@ -914,8 +966,9 @@ class ZonkeyLayer(nn.Module):
         # from, and the share of the reconstruction loss that scores the answer against the path
         # from that estimate to the truth (losses/reconstruction.py, _token_path_ce).
         noisy_compressed = compressed if skip_add_noise else self.add_noise(compressed, noise_level)
-        denoised, is_real_inferred = self.compressed_to_denoised(noisy_compressed, noise_level, self_cond=self_cond,
-                                                                 self_cond_keep=self_cond_keep)
+        denoised, is_real_inferred, layer_existence = self.compressed_to_denoised(
+            noisy_compressed, noise_level, self_cond=self_cond, self_cond_keep=self_cond_keep,
+            return_layer_existence=True)
 
         if input_sequence is None:
             return denoised, None, is_real_inferred
@@ -994,6 +1047,17 @@ class ZonkeyLayer(nn.Module):
             "reconstruction_loss": reconstruction_loss,
             "bos_loss": dbos_ce_loss * Config.EXISTS_WEIGHT[self.level],
         }
+        if layer_existence is not None:
+            # Config.EXISTENCE_PER_LAYER: the estimates the Denoiser's layers attended with (the
+            # draft's and the one read after every layer but the last) get the loss of the final
+            # one, averaged over them. Its own term (training_forward names it layer_<pass>_bos_loss),
+            # outside loss/progress and outside the level's mean (models/zonkey.py, EXTRA_LOSS_PREFIXES).
+            layer_c = [e[:, ::self.k] if self.k > 1 else e for e in layer_existence]
+            if self.exists_layer_weight > 0:
+                label_entropy = bce(label_c, label_c, reduction='none')[:, 1:].mean()
+                per_layer = torch.stack([bce(e, label_c, reduction='none')[:, 1:].mean() for e in layer_c]).mean()
+                losses["layer_bos_loss"] = ((per_layer - label_entropy)
+                                            * Config.EXISTS_WEIGHT[self.level] * self.exists_layer_weight)
         if "value" in progress:
             # Not a loss term and not "metric_"-prefixed: training_forward scales it like
             # reconstruction_loss and logs it as metric_progress_<name>.
@@ -1010,6 +1074,16 @@ class ZonkeyLayer(nn.Module):
                 ((real_c.detach() - label_c).abs() * metric_weights).sum()
                 / metric_denom
             ).detach()
+            if layer_existence is not None:
+                # The same error for the draft's estimate and, averaged, for the ones read
+                # between the layers; and how far the draft's unit length is from the label's.
+                losses["metric_draft_existence_mae"] = (
+                    ((layer_c[0].detach() - label_c).abs() * metric_weights).sum() / metric_denom).detach()
+                if len(layer_c) > 1:
+                    between = torch.stack([((e.detach() - label_c).abs() * metric_weights).sum() for e in layer_c[1:]]).mean()
+                    losses["metric_layer_existence_mae"] = (between / metric_denom).detach()
+                losses["metric_draft_length_error"] = (layer_c[0].detach().sum(1) - label_c.sum(1)).abs().mean().detach()
+                losses["metric_clean_length_error"] = (real_c.detach().sum(1) - label_c.sum(1)).abs().mean().detach()
             if self.level == 0:
                 decoded_norm = F.normalize(denoised.detach(), p=2, dim=-1)
                 token_norm = F.normalize(self.previous_layer.weight.detach(), p=2, dim=-1)
@@ -2251,6 +2325,8 @@ class ZonkeyLayer(nn.Module):
         if clean_uniformity is not None:
             losses["coverage_loss"] = clean_uniformity * Config.COVERAGE_WEIGHT[self.level]
         losses["clean_bos_loss"] = clean_losses["bos_loss"]
+        if "layer_bos_loss" in clean_losses:
+            losses["layer_clean_bos_loss"] = clean_losses["layer_bos_loss"]
         if mlm_loss is not None:
             losses["clean_mlm_loss"] = mlm_loss * Config.MLM_WEIGHT[self.level]
         losses["clean_reconstruction_loss"] = clean_losses["reconstruction_loss"] * Config.CLEAN_RECONSTRUCTION_WEIGHT[self.level]
@@ -2260,11 +2336,15 @@ class ZonkeyLayer(nn.Module):
             losses["clean_stitcher_sequence_loss"] = clean_losses["stitcher_sequence_loss"]
         if fm_losses is not None:
             losses["fm_bos_loss"] = fm_losses["bos_loss"]
+            if "layer_bos_loss" in fm_losses:
+                losses["layer_fm_bos_loss"] = fm_losses["layer_bos_loss"]
             losses["fm_reconstruction_loss"] = fm_losses["reconstruction_loss"] * Config.DIRTY_RECONSTRUCTION_WEIGHT[self.level]
             losses["fm_flow_velocity_loss"] = fm_losses["flow_velocity_loss"] * flow_w
         if denoised_mlm_loss is not None:
             losses["fm_mlm_loss"] = denoised_mlm_loss * Config.DIRTY_MLM_WEIGHT[self.level]
         losses["dirty_bos_loss"] = dirty_losses["bos_loss"]
+        if "layer_bos_loss" in dirty_losses:
+            losses["layer_dirty_bos_loss"] = dirty_losses["layer_bos_loss"]
         losses["dirty_reconstruction_loss"] = dirty_losses["reconstruction_loss"] * Config.DIRTY_RECONSTRUCTION_WEIGHT[self.level]
         if "flow_velocity_loss" in dirty_losses:
             losses["dirty_flow_velocity_loss"] = dirty_losses["flow_velocity_loss"] * flow_w

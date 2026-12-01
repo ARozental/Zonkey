@@ -23,6 +23,27 @@ def _checkpoint_layers():
             and torch.is_grad_enabled() and _LAYER_CHECKPOINT_OFF[0] == 0)
 
 
+def open_new_attention_gates(module: nn.Module, missing_keys, loaded_keys) -> int:
+    """After a load with strict=False: an attention gate (GATED_ATTENTION) that the checkpoint
+    did not have, in a layer whose attention weights it did have, starts open (weight 0, bias 6:
+    a factor of 0.998 on every head) instead of at its random start (about 0.5). The layer then
+    computes what its loaded weights computed without a gate. This is the case of a Decompressor
+    trained as a decoder layer and continued as an encoder layer (Config.DECOMPRESSOR_ENCODER).
+    Returns the number of gate tensors set."""
+    loaded, live, done = set(loaded_keys), module.state_dict(), 0     # state_dict shares the parameters' storage
+    with torch.no_grad():
+        for key in missing_keys:
+            stem, _, leaf = key.rpartition(".gate_proj.")
+            if not stem or leaf not in ("weight", "bias") or stem + ".W_qkv.weight" not in loaded:
+                continue
+            if leaf == "weight":
+                live[key].zero_()
+            else:
+                live[key].fill_(6.0)
+            done += 1
+    return done
+
+
 def _stack_precision():
     """bf16 autocast inside the transformer stacks when Config.STACK_BF16 (outputs are returned in
     float32, so every loss, norm and cosine outside the stacks stays float32)."""
@@ -249,6 +270,7 @@ class ProbabilisticAttention(nn.Module):
         x: torch.Tensor, 
         existence_probs: Optional[torch.Tensor] = None,
         causal: bool = False,
+        isolated_prefix: int = 0,
     ) -> Tuple[torch.Tensor]:
         """
         Apply multi-head attention with optional KV caching.
@@ -261,6 +283,10 @@ class ProbabilisticAttention(nn.Module):
                 and earlier keys only. existence_probs is then read as real / not real
                 (positions at 0 are neither read nor written); the soft scaling of later keys
                 has nothing to act on.
+            isolated_prefix: the first isolated_prefix positions (the decode prompt: time,
+                self-condition, code) are read by every position and read only each other, so
+                nothing that follows can change them (the encoder Decompressor,
+                Config.DECOMPRESSOR_ENCODER).
         Returns:
             output
         """
@@ -304,6 +330,11 @@ class ProbabilisticAttention(nn.Module):
             
             # Expand for heads: (B, 1, T, T)
             attn_bias = attn_bias.unsqueeze(1)
+
+        if isolated_prefix > 0:
+            wall = torch.zeros(seq_len, seq_len, device=x.device, dtype=Q.dtype)
+            wall[:isolated_prefix, isolated_prefix:] = float('-inf')
+            attn_bias = wall if attn_bias is None else attn_bias + wall
 
         # Apply Scaled Dot Product Attention (uses FlashAttention/MemoryEfficient kernels if available)
         attn_output = F.scaled_dot_product_attention(
@@ -660,16 +691,20 @@ class TransformerLayer(nn.Module):
         self.ff = make_feed_forward(d_model, int(d_ff), dropout)
     
     def encode(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False,
-               causal: bool = False) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
+               causal: bool = False, isolated_prefix: int = 0) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
         """Encoder forward pass, with optional EoS computation. causal: the same layer read
-        strictly left to right (ProbabilisticAttention only)."""
+        strictly left to right (ProbabilisticAttention only). isolated_prefix: see
+        ProbabilisticAttention.forward."""
         residual = x
         x = self.norm1(x)
         
         if is_linear:
             assert not causal, "causal is not implemented for the linear attention"
+            assert not isolated_prefix, "isolated_prefix is not implemented for the linear attention"
             mask = existence_probs.bool() if is_linear else None
             attn_out = self.self_attn(x, mask=mask)
+        elif isolated_prefix:
+            attn_out = self.self_attn(x, existence_probs=existence_probs, causal=causal, isolated_prefix=isolated_prefix)
         elif causal:
             attn_out = self.self_attn(x, existence_probs=existence_probs, causal=True)
         else:
@@ -798,8 +833,21 @@ class Transformer(nn.Module):
             nn.init.normal_(layer.ff[3].weight, mean=0, std=layer_scale * 0.01)
             nn.init.zeros_(layer.ff[3].bias)
     
+    def _layer_step(self, layer, x, existence_probs, is_linear, causal, isolated_prefix, existence_fn, existence_args):
+        """One layer and, with existence_fn, the existence the next layer attends with, read from
+        this layer's output. One unit for the per-layer checkpoint, so what the read keeps for
+        backward is recomputed like the layer's own activations."""
+        existence_probs, x = layer.encode(x, existence_probs, is_linear=is_linear, causal=causal,
+                                          isolated_prefix=isolated_prefix)
+        if existence_fn is not None:
+            real = existence_fn(x, *existence_args)             # [B, L]: the positions after the prompt
+            prompt = existence_probs[:, :existence_probs.shape[1] - real.shape[1]]
+            existence_probs = torch.cat([prompt, real.to(existence_probs.dtype)], dim=1)
+        return existence_probs, x
+
     def encode(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None,
-               causal: bool = False) -> torch.Tensor:
+               causal: bool = False, isolated_prefix: int = 0,
+               existence_fn: Optional[Callable] = None, existence_args: tuple = ()):
         """
         Encode method - matches TransformerEncoder behavior exactly.
         
@@ -808,9 +856,16 @@ class Transformer(nn.Module):
             existence_probs: Either float probabilities (normal mode) or boolean mask (linear mode)
             is_linear: If True, uses linear attention and treats existence_probs as boolean mask
             causal: the same weights read strictly left to right (the AR pass)
+            isolated_prefix: see ProbabilisticAttention.forward (the encoder Decompressor)
+            existence_fn: Config.EXISTENCE_PER_LAYER (the decode pass only). After every layer
+                but the last, existence_fn(layer output, *existence_args) -> [B, L] replaces the
+                existence of the L positions after the prompt, and the next layer attends with it.
+                The return value is then (output, [the existence after each layer but the last,
+                prompt positions included]).
         """
+        layer_existence = None
         with _stack_precision():
-            if noise_level is None:
+            if noise_level is None and existence_fn is None and not isolated_prefix:
                 ckpt = _checkpoint_layers()
                 for i, layer in enumerate(self.layers):
                     if ckpt:
@@ -818,8 +873,24 @@ class Transformer(nn.Module):
                             layer.encode, x, existence_probs, is_linear, causal, use_reentrant=False)
                     else:
                         existence_probs, x = layer.encode(x, existence_probs, is_linear=is_linear, causal=causal)
+            elif noise_level is None:
+                ckpt = _checkpoint_layers()
+                layer_existence = []
+                last = len(self.layers) - 1
+                for i, layer in enumerate(self.layers):
+                    read = existence_fn if i < last else None
+                    if ckpt:
+                        existence_probs, x = torch.utils.checkpoint.checkpoint(
+                            self._layer_step, layer, x, existence_probs, is_linear, causal, isolated_prefix,
+                            read, existence_args, use_reentrant=False)
+                    else:
+                        existence_probs, x = self._layer_step(layer, x, existence_probs, is_linear, causal,
+                                                              isolated_prefix, read, existence_args)
+                    if read is not None:
+                        layer_existence.append(existence_probs)
             else:
                 assert not causal, "causal is not implemented together with noise_level"
+                assert existence_fn is None and not isolated_prefix, "not implemented together with noise_level"
                 i=0
                 while i < len(self.layers)-1:
                     existence_probs, layer_out_clean = self.layers[i].encode(x, existence_probs, is_linear=is_linear)
@@ -829,12 +900,16 @@ class Transformer(nn.Module):
                     x = layer_out_clean*(1-noise_level) + layer_out_noisy*noise_level
                     i += 2
             x = self.last_layer_norm(x)
+        if existence_fn is not None:
+            return x.float(), layer_existence
         return x.float()
     
     def forward(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None,
-                causal: bool = False) -> torch.Tensor:
+                causal: bool = False, isolated_prefix: int = 0,
+                existence_fn: Optional[Callable] = None, existence_args: tuple = ()):
         """Forward method - matches Transformer behavior exactly."""
-        return self.encode(x, existence_probs, is_linear=is_linear, noise_level=noise_level, causal=causal)
+        return self.encode(x, existence_probs, is_linear=is_linear, noise_level=noise_level, causal=causal,
+                           isolated_prefix=isolated_prefix, existence_fn=existence_fn, existence_args=existence_args)
 
     def decode(self, x: torch.Tensor) -> torch.Tensor:
         """Decode method - matches TransformerDecoder behavior exactly."""
@@ -959,8 +1034,10 @@ class TransformerEncoder(Transformer):
                         window_size, compute_eos_fn, use_rezero=use_rezero, init_scale=init_scale)
     
     def forward(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None,
-                causal: bool = False) -> torch.Tensor:
-        return self.encode(x, existence_probs,is_linear=is_linear,noise_level=noise_level, causal=causal)
+                causal: bool = False, isolated_prefix: int = 0,
+                existence_fn: Optional[Callable] = None, existence_args: tuple = ()):
+        return self.encode(x, existence_probs,is_linear=is_linear,noise_level=noise_level, causal=causal,
+                           isolated_prefix=isolated_prefix, existence_fn=existence_fn, existence_args=existence_args)
 
 class TransformerDecoder(Transformer):
     """Backward compatible TransformerDecoder using unified Transformer."""
