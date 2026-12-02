@@ -240,6 +240,11 @@ class Config:
     # as every run so far. A checkpoint trained with the other setting loads (the tensors have
     # the same names; the encoder layer adds the attention gate) but has to re-learn the draft.
     DECOMPRESSOR_ENCODER = False
+    # With DECOMPRESSOR_ENCODER: a learned query reads the prompt and itself, not the other
+    # queries. At the Decompressor's first layer the queries are the same for every unit, so
+    # reading each other tells them nothing about the code; its own position gives a query
+    # somewhere to put attention it does not spend on the code. No new weights.
+    DECOMPRESSOR_QUERIES_APART = False
     # True: in the decode pass the existence the Denoiser's Probabilistic Attention works with is
     # read again after every layer, from that layer's output, the way the final estimate is read
     # from the last one (same head, the stack's final norm, plus the draft where

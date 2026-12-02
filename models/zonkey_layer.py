@@ -566,7 +566,9 @@ class ZonkeyLayer(nn.Module):
             _mark_batch_dynamic(draft_in)
             if self.decompressor_encoder:
                 # No existence yet (it is read from this draft): every query counts fully.
-                drafted = self.decompressor(draft_in, None, isolated_prefix=prompt_len)[:, prompt_len:, :]
+                drafted = self.decompressor(draft_in, None, isolated_prefix=prompt_len,
+                                            queries_apart=bool(getattr(Config, "DECOMPRESSOR_QUERIES_APART", False))
+                                            )[:, prompt_len:, :]
             else:
                 drafted = self.decompressor(draft_in)[:, prompt_len:, :]
             vectors = F.normalize(drafted, p=2, dim=-1) * self.dim_norm

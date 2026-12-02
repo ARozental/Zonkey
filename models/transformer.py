@@ -271,6 +271,7 @@ class ProbabilisticAttention(nn.Module):
         existence_probs: Optional[torch.Tensor] = None,
         causal: bool = False,
         isolated_prefix: int = 0,
+        queries_apart: bool = False,
     ) -> Tuple[torch.Tensor]:
         """
         Apply multi-head attention with optional KV caching.
@@ -287,6 +288,8 @@ class ProbabilisticAttention(nn.Module):
                 self-condition, code) are read by every position and read only each other, so
                 nothing that follows can change them (the encoder Decompressor,
                 Config.DECOMPRESSOR_ENCODER).
+            queries_apart: with isolated_prefix, a position after the prefix reads the prefix and
+                itself, not the other positions after it (Config.DECOMPRESSOR_QUERIES_APART).
         Returns:
             output
         """
@@ -334,6 +337,9 @@ class ProbabilisticAttention(nn.Module):
         if isolated_prefix > 0:
             wall = torch.zeros(seq_len, seq_len, device=x.device, dtype=Q.dtype)
             wall[:isolated_prefix, isolated_prefix:] = float('-inf')
+            if queries_apart:
+                wall[isolated_prefix:, isolated_prefix:] = float('-inf')
+                wall.diagonal().zero_()
             attn_bias = wall if attn_bias is None else attn_bias + wall
 
         # Apply Scaled Dot Product Attention (uses FlashAttention/MemoryEfficient kernels if available)
@@ -691,7 +697,8 @@ class TransformerLayer(nn.Module):
         self.ff = make_feed_forward(d_model, int(d_ff), dropout)
     
     def encode(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False,
-               causal: bool = False, isolated_prefix: int = 0) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
+               causal: bool = False, isolated_prefix: int = 0,
+               queries_apart: bool = False) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
         """Encoder forward pass, with optional EoS computation. causal: the same layer read
         strictly left to right (ProbabilisticAttention only). isolated_prefix: see
         ProbabilisticAttention.forward."""
@@ -704,7 +711,8 @@ class TransformerLayer(nn.Module):
             mask = existence_probs.bool() if is_linear else None
             attn_out = self.self_attn(x, mask=mask)
         elif isolated_prefix:
-            attn_out = self.self_attn(x, existence_probs=existence_probs, causal=causal, isolated_prefix=isolated_prefix)
+            attn_out = self.self_attn(x, existence_probs=existence_probs, causal=causal,
+                                      isolated_prefix=isolated_prefix, queries_apart=queries_apart)
         elif causal:
             attn_out = self.self_attn(x, existence_probs=existence_probs, causal=True)
         else:
@@ -833,12 +841,13 @@ class Transformer(nn.Module):
             nn.init.normal_(layer.ff[3].weight, mean=0, std=layer_scale * 0.01)
             nn.init.zeros_(layer.ff[3].bias)
     
-    def _layer_step(self, layer, x, existence_probs, is_linear, causal, isolated_prefix, existence_fn, existence_args):
+    def _layer_step(self, layer, x, existence_probs, is_linear, causal, isolated_prefix, existence_fn, existence_args,
+                    queries_apart=False):
         """One layer and, with existence_fn, the existence the next layer attends with, read from
         this layer's output. One unit for the per-layer checkpoint, so what the read keeps for
         backward is recomputed like the layer's own activations."""
         existence_probs, x = layer.encode(x, existence_probs, is_linear=is_linear, causal=causal,
-                                          isolated_prefix=isolated_prefix)
+                                          isolated_prefix=isolated_prefix, queries_apart=queries_apart)
         if existence_fn is not None:
             real = existence_fn(x, *existence_args)             # [B, L]: the positions after the prompt
             prompt = existence_probs[:, :existence_probs.shape[1] - real.shape[1]]
@@ -847,7 +856,7 @@ class Transformer(nn.Module):
 
     def encode(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None,
                causal: bool = False, isolated_prefix: int = 0,
-               existence_fn: Optional[Callable] = None, existence_args: tuple = ()):
+               existence_fn: Optional[Callable] = None, existence_args: tuple = (), queries_apart: bool = False):
         """
         Encode method - matches TransformerEncoder behavior exactly.
         
@@ -882,10 +891,10 @@ class Transformer(nn.Module):
                     if ckpt:
                         existence_probs, x = torch.utils.checkpoint.checkpoint(
                             self._layer_step, layer, x, existence_probs, is_linear, causal, isolated_prefix,
-                            read, existence_args, use_reentrant=False)
+                            read, existence_args, queries_apart, use_reentrant=False)
                     else:
                         existence_probs, x = self._layer_step(layer, x, existence_probs, is_linear, causal,
-                                                              isolated_prefix, read, existence_args)
+                                                              isolated_prefix, read, existence_args, queries_apart)
                     if read is not None:
                         layer_existence.append(existence_probs)
             else:
@@ -906,10 +915,11 @@ class Transformer(nn.Module):
     
     def forward(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None,
                 causal: bool = False, isolated_prefix: int = 0,
-                existence_fn: Optional[Callable] = None, existence_args: tuple = ()):
+                existence_fn: Optional[Callable] = None, existence_args: tuple = (), queries_apart: bool = False):
         """Forward method - matches Transformer behavior exactly."""
         return self.encode(x, existence_probs, is_linear=is_linear, noise_level=noise_level, causal=causal,
-                           isolated_prefix=isolated_prefix, existence_fn=existence_fn, existence_args=existence_args)
+                           isolated_prefix=isolated_prefix, existence_fn=existence_fn, existence_args=existence_args,
+                           queries_apart=queries_apart)
 
     def decode(self, x: torch.Tensor) -> torch.Tensor:
         """Decode method - matches TransformerDecoder behavior exactly."""
@@ -1035,9 +1045,10 @@ class TransformerEncoder(Transformer):
     
     def forward(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None,
                 causal: bool = False, isolated_prefix: int = 0,
-                existence_fn: Optional[Callable] = None, existence_args: tuple = ()):
+                existence_fn: Optional[Callable] = None, existence_args: tuple = (), queries_apart: bool = False):
         return self.encode(x, existence_probs,is_linear=is_linear,noise_level=noise_level, causal=causal,
-                           isolated_prefix=isolated_prefix, existence_fn=existence_fn, existence_args=existence_args)
+                           isolated_prefix=isolated_prefix, existence_fn=existence_fn, existence_args=existence_args,
+                           queries_apart=queries_apart)
 
 class TransformerDecoder(Transformer):
     """Backward compatible TransformerDecoder using unified Transformer."""

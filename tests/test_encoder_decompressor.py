@@ -64,6 +64,13 @@ def test_isolated_prefix():
             exist = torch.ones(3, S); exist[:, 12:] = 0.3
             e1, e2 = enc(x, exist, isolated_prefix=P), enc(x2, exist, isolated_prefix=P)
             assert torch.equal(e1[:, :P], e2[:, :P]) and not torch.allclose(e1[:, P:], e2[:, P:], atol=1e-4)
+            # queries apart: a query reads the prefix and itself, no other query
+            a1, a2 = enc.layers[0].encode(x, None, isolated_prefix=P, queries_apart=True)[1], enc.layers[0].encode(x2, None, isolated_prefix=P, queries_apart=True)[1]
+            others = [i for i in range(S) if i != 11]
+            assert torch.equal(a1[:, others], a2[:, others]) and not torch.allclose(a1[:, 11], a2[:, 11], atol=1e-4)
+            a3 = enc.layers[0].encode(x3, None, isolated_prefix=P, queries_apart=True)[1]
+            assert not torch.allclose(a1[:, P:], a3[:, P:], atol=1e-4), "every query still reads the prefix"
+            assert torch.isfinite(enc(x, None, isolated_prefix=P, queries_apart=True)).all()
             # the argument's default changes nothing
             assert torch.equal(enc(x, exist), enc(x, exist, isolated_prefix=0))
             assert not torch.allclose(enc(x, exist)[:, :P], enc(x2, exist)[:, :P], atol=1e-4)
