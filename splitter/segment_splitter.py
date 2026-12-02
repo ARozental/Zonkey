@@ -81,7 +81,13 @@ class LinearEncoder(nn.Module):
         
         x = self.proj(x)
         logits = self.initial_bias+(x+self.bias)/self.sqrt_d
-        x = torch.sigmoid(logits)*(1-Config.EPS) + Config.EPS
+        # BOS_PROB_MAX: the largest boundary probability the Splitter gives (None: 1 - EPS). A
+        # scale, not a clamp: the gradient to the logits keeps its shape below the cap.
+        top = getattr(Config, "BOS_PROB_MAX", None)
+        if top is None:
+            x = torch.sigmoid(logits)*(1-Config.EPS) + Config.EPS
+        else:
+            x = torch.sigmoid(logits)*(float(top)-Config.EPS) + Config.EPS
         x = x.squeeze(-1)
         return x
 
