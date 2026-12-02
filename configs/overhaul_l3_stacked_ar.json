@@ -176,6 +176,7 @@
     "ONE_LEVEL_GRADIENTS": true,
     "PARALLEL_DRAFT": true,
     "DECOMPRESSOR_ENCODER": true,
+    "DECOMPRESSOR_QUERIES_APART": true,
     "EXISTENCE_PER_LAYER": true,
     "EXISTS_LAYER_WEIGHT": [
         1.0,
@@ -229,7 +230,8 @@
         0.15,
         0.15
     ],
-    "MISSED_BOUNDARY": 0.01,
+    "MISSED_BOUNDARY": 0.0,
+    "BOS_PROB_MAX": 0.99,
     "FF_ACTIVATION": "swiglu",
     "MUON_NEURON_NORM": true,
     "MUON_NEURON_BETA2": 0.95,
