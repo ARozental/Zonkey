@@ -498,6 +498,11 @@ class ZonkeyLayer(nn.Module):
     def compute_bos_probability_logits(self, vectors: torch.Tensor) -> torch.Tensor:
         return self.bos_layer(vectors).squeeze(-1)+Config.EOS_TARGET_BIAS[self.level]
     
+    # Outside the compiled stacks (COMPILE_TRANSFORMER_STACKS): traced into the Denoiser's graph, the
+    # backward of these reads (one cumulative product per layer) was fused into a single GPU kernel
+    # of 6.9 MB that the assembler did not finish in 40 minutes (2026-12-01). Run eagerly they are the
+    # same few small operations as the draft's and the final read, which were never compiled.
+    @torch._dynamo.disable
     def _existence_after_layer(self, x: torch.Tensor, draft: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Config.EXISTENCE_PER_LAYER: the existence the next Denoiser layer attends with, read
         from this layer's output x [B, prompt + L, D] the way the final estimate is read from the
