@@ -221,10 +221,11 @@ class Config:
     # sum to one) and the label there is s instead of about 1e-5. The Compressor reads the
     # Splitter's own existence. Replaces SOFT_BOUNDARY_SHARE (share only) where set.
     MISSED_BOUNDARY = None
-    # The largest boundary probability the Splitter's classifier gives (None = 1 - EPS, as every
-    # run so far): at 0.99 at least 1% of a window's existence passes every boundary everywhere
-    # the Splitter's probabilities are read (sampling, the Compressor, the shares, the label).
-    BOS_PROB_MAX = None
+    # The largest boundary probability, of the Splitter's classifier and of the decoding module's
+    # boundary head alike (None = as every run so far: 1 - EPS and 1 - 1e-6). At 0.99 at least 1%
+    # of a window's existence passes every boundary wherever boundary probabilities are read
+    # (sampling, the Compressor, the shares, the existence label and estimate, generation).
+    MAX_BOS_PROB = None
     # The smallest existence a position can have: label, estimate and attention weight
     # (bos_probs_to_inferred_real_position). None = EPS (1e-7), as every run so far.
     EXISTENCE_MIN = None

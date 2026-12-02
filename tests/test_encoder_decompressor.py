@@ -351,6 +351,36 @@ def test_the_ar_pass_and_generation_are_unchanged_in_kind():
         _restore(keep)
 
 
+def test_max_bos_prob():
+    from models.zonkey import Zonkey
+    keep = _keep()
+    try:
+        _new_config()
+        torch.manual_seed(0)
+        model = Zonkey(); model.train()
+        lay = model.layers[1]
+        x = torch.randn(3, 10, Config.D_MODEL[1])
+        cls_bias, head_bias = lay.segment_splitter.bos_classifier.bias, lay.bos_layer.bias
+        saved = cls_bias.detach().clone(), head_bias.detach().clone()
+        with torch.no_grad():                                    # saturated logits at every position
+            cls_bias.fill_(1e3); head_bias.fill_(1e5)
+        Config.MAX_BOS_PROB = None
+        s_off, h_off = lay.segment_splitter.bos_classifier(x), lay.compute_bos_probability(x)
+        Config.MAX_BOS_PROB = 0.99
+        s_on, h_on = lay.segment_splitter.bos_classifier(x), lay.compute_bos_probability(x)
+        assert float(s_off.max()) > 0.999 and float(h_off.max()) > 0.999, "the test needs saturated logits"
+        assert float(s_on.max()) <= 0.99 + 1e-6 and float(h_on.max()) <= 0.99 + 1e-6
+        assert torch.allclose(s_on, (s_off - Config.EPS) / (1 - Config.EPS) * (0.99 - Config.EPS) + Config.EPS, atol=1e-6)
+        assert torch.allclose(h_on, h_off * 0.99)
+        with torch.no_grad():
+            cls_bias.copy_(saved[0]); head_bias.copy_(saved[1])
+        _, losses = model.forward({"full_texts": _texts()})
+        for l in range(3):
+            assert float(_t(losses[l]["avg_bos_prob"])) <= 0.99
+    finally:
+        _restore(keep)
+
+
 def test_trainer_steps():
     from models.zonkey import PlZonkey, aggregate_leveled_losses, aggregate_progress
     keep = _keep()
@@ -395,6 +425,7 @@ if __name__ == "__main__":
     test_level_2_does_not_reach_level_0()
     test_a_checkpoint_of_the_decoder_layer_loads()
     test_the_ar_pass_and_generation_are_unchanged_in_kind()
+    test_max_bos_prob()
     seen = test_trainer_steps()
     print("ok (6 trainer steps: loss/progress %s; level-1 loss of the estimates between the layers %s)" % (
         ", ".join("%.3f" % s[0] for s in seen), ", ".join("%.3f" % s[1] for s in seen)))

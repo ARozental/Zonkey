@@ -231,7 +231,7 @@
         0.15
     ],
     "MISSED_BOUNDARY": 0.0,
-    "BOS_PROB_MAX": 0.99,
+    "MAX_BOS_PROB": 0.99,
     "FF_ACTIVATION": "swiglu",
     "MUON_NEURON_NORM": true,
     "MUON_NEURON_BETA2": 0.95,

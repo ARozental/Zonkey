@@ -488,6 +488,11 @@ class ZonkeyLayer(nn.Module):
     
     def compute_bos_probability(self, vectors: torch.Tensor) -> torch.Tensor:
         probs = torch.sigmoid(torch.clamp(self.bos_layer(vectors).squeeze(-1)/self.bos_scaling+Config.EOS_TARGET_BIAS[self.level],min=-13.8155,max=13.8155))
+        top = getattr(Config, "MAX_BOS_PROB", None)
+        if top is not None:
+            # The Splitter's cap (segment_splitter.LinearEncoder): the estimate can fall behind a
+            # boundary only as far as the label it is trained on.
+            probs = probs * float(top)
         if self.k > 1:
             # Only child starts can end a window (as in the splitter): existence is constant
             # over a child's tokens.
