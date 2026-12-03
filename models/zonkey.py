@@ -725,7 +725,8 @@ class PlZonkey(pl.LightningModule):
                     if self.tb_writer is not None and _tb_text_buf is not None:
                         _captured = _tb_text_buf.getvalue()
                         if _captured.strip():
-                            self.tb_writer.add_text("samples/generated", _captured, _print_step)
+                            # At the scalars' step (global_step + the resume offset), not global_step.
+                            self.tb_writer.add_text("samples/generated", _captured, self._schedule_step())
 
     def configure_optimizers(self):
         if Config.USE_MUON:

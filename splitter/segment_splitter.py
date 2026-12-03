@@ -362,13 +362,20 @@ class SegmentSplitter(nn.Module):
         return torch.where(window_is_real > 0.5, win, torch.full_like(win, 1.0 - 1e-6))
 
     def missed_boundary_probs(self, window_bos_probs, window_is_real):
-        """The windows' BOS probabilities as the decoding module's existence label reads them when
-        every boundary is missed with probability s (MISSED_BOUNDARY): p -> (1 - s) p on the text.
-        Past the text they are left alone: there the window must stop existing. Off: unchanged."""
+        """The windows' BOS probabilities as the decoding module's existence label reads them.
+        On the text, every boundary is missed with probability s (MISSED_BOUNDARY): p -> (1 - s) p.
+        Past the text the window must stop existing: the label stops it as hard as the decoding
+        module's boundary head can, MAX_BOS_PROB (ZonkeyLayer.compute_bos_probability scales the
+        head by it), so 1 - 1e-6 there would be a target the head cannot reach. The Compressor
+        and the ownership shares keep the hard stop. Both settings off: unchanged."""
         s = missed_boundary(self.level)
-        if s <= 0.0:
+        top = getattr(Config, "MAX_BOS_PROB", None)
+        if s <= 0.0 and top is None:
             return window_bos_probs
-        return torch.where(window_is_real > 0.5, window_bos_probs * (1.0 - s), window_bos_probs)
+        on_text = window_is_real > 0.5
+        label = window_bos_probs * (1.0 - s) if s > 0.0 else window_bos_probs
+        past = window_bos_probs if top is None else window_bos_probs.clamp(max=float(top))
+        return torch.where(on_text, label, past)
 
     def forward(self, input_sequence, is_real_position, deterministic=False, input_tokens=None):
         batch_size, full_seq_len, _ = input_sequence.shape

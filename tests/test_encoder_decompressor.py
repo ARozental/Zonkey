@@ -381,6 +381,55 @@ def test_max_bos_prob():
         _restore(keep)
 
 
+def test_padding_label_is_reachable():
+    """Past the text the existence label stops the window as hard as the capped boundary head can:
+    with MAX_BOS_PROB 0.99 the first position past the text keeps 0.01 of the existence before it
+    (the head's floor), not 1e-6. On the text the label is unchanged; the Compressor's existence
+    (the raw window probabilities) is untouched; off, the very same tensor comes back."""
+    from models.zonkey import Zonkey
+    keep = _keep()
+    try:
+        _new_config()
+        Config.MISSED_BOUNDARY = 0.0
+        torch.manual_seed(0)
+        model = Zonkey()
+        lay = model.layers[1]
+        sp = lay.segment_splitter
+        L = 16
+        probs = torch.full((1, L), 1e-4)
+        probs[0, [0, 5]] = 0.99 - 1e-3                      # a window start and one boundary on the text
+        real = torch.zeros(1, L)
+        real[0, :10] = 1                                    # the text ends after position 9
+        probs = torch.where(real > 0.5, probs, torch.full_like(probs, 1 - 1e-6))   # as the Splitter lays them out
+        Config.MAX_BOS_PROB = None
+        assert sp.missed_boundary_probs(probs, real) is probs
+        Config.MAX_BOS_PROB = 0.99
+        label_p = sp.missed_boundary_probs(probs, real)
+        assert torch.equal(label_p[0, :10], probs[0, :10])              # on the text: unchanged
+        assert float(label_p[0, 10:].max()) <= 0.99 + 1e-7              # past it: at most the head's cap
+        label = lay.bos_probs_to_inferred_real_position(label_p)[0]
+        ratio = float(label[10] / label[9])
+        assert abs(ratio - 0.01) < 1e-4, ratio                         # one capped stop: 1 - 0.99
+        # the head saturated everywhere reaches exactly that: 1 - 0.99 per position
+        x = torch.randn(1, L, Config.D_MODEL[1])
+        with torch.no_grad():
+            saved = lay.bos_layer.bias.detach().clone()
+            lay.bos_layer.bias.fill_(1e5)
+            head = lay.bos_probs_to_inferred_real_position(lay.compute_bos_probability(x))[0]
+            lay.bos_layer.bias.copy_(saved)
+        assert abs(float(head[1] / head[0]) - 0.01) < 1e-4
+        # a whole forward pass runs, and the word metric comes with its admitted share
+        _, losses = model.forward({"full_texts": _texts()})
+        for l in range(3):
+            for k, v in losses[l].items():
+                if k.startswith("metric_") and "word" in k:
+                    assert 0.0 <= float(_t(v)) <= 1.0, (l, k)
+            if "metric_child_word_acc" in losses[l]:
+                assert "metric_child_word_admitted" in losses[l]
+    finally:
+        _restore(keep)
+
+
 def test_trainer_steps():
     from models.zonkey import PlZonkey, aggregate_leveled_losses, aggregate_progress
     keep = _keep()
@@ -426,6 +475,7 @@ if __name__ == "__main__":
     test_a_checkpoint_of_the_decoder_layer_loads()
     test_the_ar_pass_and_generation_are_unchanged_in_kind()
     test_max_bos_prob()
+    test_padding_label_is_reachable()
     seen = test_trainer_steps()
     print("ok (6 trainer steps: loss/progress %s; level-1 loss of the estimates between the layers %s)" % (
         ", ".join("%.3f" % s[0] for s in seen), ", ".join("%.3f" % s[1] for s in seen)))

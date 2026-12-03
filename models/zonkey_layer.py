@@ -1504,7 +1504,11 @@ class ZonkeyLayer(nn.Module):
                 student_ids = (F.normalize(student_sequence.detach(), p=2, dim=-1) @ table.t()).argmax(-1)
                 correct = (student_ids == teacher_ids) & kept
                 words = kept.any(-1) & (kept == keep.bool()).all(-1)   # every kept char confident
-                word_ok = ((student_ids == teacher_ids) | ~kept).all(-1)
+                # A word is right when the student writes the teacher's characters AND stops where
+                # the teacher stops: both decodes are read at their own length (existence > 0.1,
+                # the cut generation uses), so "cats" for "cat" is wrong.
+                same_length = ((student_real > 0.1) == keep.bool()).all(-1)
+                word_ok = ((student_ids == teacher_ids) | ~kept).all(-1) & same_length
                 for suffix, m in groups:
                     kept_m = kept & m[:, None]
                     if bool(kept_m.any()):
@@ -1512,6 +1516,10 @@ class ZonkeyLayer(nn.Module):
                     words_m = words & m
                     if bool(words_m.any()):
                         metrics["metric_child_word_acc" + suffix] = word_ok[words_m].float().mean().detach()
+                    # The share of the teacher's words the confidence filter admits to the word metric.
+                    has_word = keep.bool().any(-1) & m
+                    if bool(has_word.any()):
+                        metrics["metric_child_word_admitted" + suffix] = (words_m.sum() / has_word.sum()).float().detach()
         else:
             # The lower level's decodes compared per grandchild (k tokens each when lower.k > 1).
             if lower.k > 1:
@@ -1743,6 +1751,7 @@ class ZonkeyLayer(nn.Module):
                 bank={"codes": bank_codes, "ids": bank_ids, "target_ids": tgt_ids}, displaced=None, from_ar=True)
             renamed = {"metric_interface_p": "metric_ar_bank_p", "metric_interface_right_pick": "metric_ar_right_pick",
                        "metric_child_char_acc": "metric_ar_child_char_acc", "metric_child_word_acc": "metric_ar_child_word_acc",
+                       "metric_child_word_admitted": "metric_ar_child_word_admitted",
                        "metric_child_cos": "metric_ar_child_cos",
                        "progress_interface_sequence_loss": "metric_ar_reconstruction_unweighted"}
             for old, new in renamed.items():
@@ -2471,7 +2480,8 @@ class ZonkeyLayer(nn.Module):
         is_real_inferred = self.bos_probs_to_inferred_real_position(all_sentence_bos_probs) #with learning on the bos probs
         # MISSED_BOUNDARY: the decoding module's existence label is built as if every boundary were
         # missed with probability s (s behind one certain boundary, s^2 behind two), the same
-        # existence the ownership shares use. The Compressor above reads the Splitter's own.
+        # existence the ownership shares use; past the text it stops at MAX_BOS_PROB, the most the
+        # decoding head can give. The Compressor above reads the Splitter's own.
         label_bos_probs = self.segment_splitter.missed_boundary_probs(all_sentence_bos_probs, all_sentence_is_real)
 
         # Character range each kept window owns and its content id (utils/content_id.py).
