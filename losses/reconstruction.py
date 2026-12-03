@@ -96,7 +96,10 @@ def _child_path_ce(denoised, previous_denoised, target_sequences, splitter_exist
     N = batch * seq_len
     prev_u = F.normalize(previous_denoised, p=2, dim=-1)
     targ_u = F.normalize(target_sequences, p=2, dim=-1)
-    pos_sim, _, optimal_t = arc_cosine_similarity_seq(prev_u, denoised, targ_u, splitter_existence_share)
+    # Config.ARC_PATH_EXACT: the window's fraction t found on the arc, where this term scores (default:
+    # on the chord, arc_cosine_similarity_seq).
+    pos_sim, _, optimal_t = arc_cosine_similarity_seq(prev_u, denoised, targ_u, splitter_existence_share,
+                                                      exact_arc=bool(getattr(Config, "ARC_PATH_EXACT", False)))
     d_n = F.normalize(denoised.reshape(N, hidden), p=2, dim=-1)
     prev_flat, targ_flat = prev_u.reshape(N, hidden), targ_u.reshape(N, hidden)
     t = optimal_t.view(batch, 1).repeat_interleave(seq_len, dim=0)          # (N, 1)

@@ -652,31 +652,56 @@ def slerp(a: torch.Tensor, b: torch.Tensor, t: torch.Tensor, eps: float = 1e-6) 
     return result_unit * radius
 
 
-def arc_cosine_similarity_seq(input_sequence, high_noise_input, low_noise_input, splitter_existence_share):
+def arc_cosine_similarity_seq(input_sequence, high_noise_input, low_noise_input, splitter_existence_share,
+                              exact_arc=False):
     """
     Exact same API and return shapes as segment_cosine_similarity_seq,
     but uses the true great-circle arc (SLERP) instead of the chord.
+
+    The window's fraction t (one per window, a weighted mean over its positions, then checked
+    against 0 and 1 on the arc): by default each position's t is the closest point on the CHORD
+    from input_sequence to low_noise_input, which is that point's fraction of the chord, not of the
+    arc (an answer on the arc at a 110-degree move gets a point up to 10 degrees off). Right for a
+    caller that scores on the chord (losses.reconstruction._token_path_ce, level 0). exact_arc
+    (Config.ARC_PATH_EXACT, for _child_path_ce, which scores on the arc): each position's t is the
+    closest point on the great-circle ARC, theta / omega with theta = atan2(h . e2, h . a), or the
+    nearer end when theta falls outside [0, omega].
     """
     eps = 1e-6
     batch, seq_len, hidden_dim = input_sequence.shape
 
     weights = splitter_existence_share / (splitter_existence_share.sum(dim=1, keepdim=True) + eps)
 
-    # Fast chord-based candidates (excellent heuristic for the arc)
-    d = low_noise_input - input_sequence
-    h_dot_a = torch.sum(high_noise_input * input_sequence, dim=-1)
-    h_dot_d = torch.sum(high_noise_input * d, dim=-1)
-    a_dot_a = torch.sum(input_sequence * input_sequence, dim=-1)
-    a_dot_d = torch.sum(input_sequence * d, dim=-1)
-    d_dot_d = torch.sum(d * d, dim=-1)
+    if exact_arc:
+        a = F.normalize(input_sequence, p=2, dim=-1)
+        b = F.normalize(low_noise_input, p=2, dim=-1)
+        h = F.normalize(high_noise_input, p=2, dim=-1)
+        ab = (a * b).sum(dim=-1).clamp(-1.0 + eps, 1.0 - eps)
+        omega = torch.acos(ab)
+        e2 = (b - ab.unsqueeze(-1) * a) / torch.sin(omega).unsqueeze(-1)     # unit, in the plane, 90 deg from a
+        h_a, h_e2, h_b = (h * a).sum(dim=-1), (h * e2).sum(dim=-1), (h * b).sum(dim=-1)
+        theta = torch.atan2(h_e2, h_a)                                        # the answer's angle on the circle
+        in_arc = (theta >= 0.0) & (theta <= omega)
+        t_per_position = torch.where(in_arc, theta / omega, (h_b > h_a).to(theta.dtype))
+        # How much the answer's cosine moves along the arc: the spherical |h . d|.
+        sensitivity = omega * torch.hypot(h_a, h_e2)
+    else:
+        # Fast chord-based candidates (excellent heuristic for the arc)
+        d = low_noise_input - input_sequence
+        h_dot_a = torch.sum(high_noise_input * input_sequence, dim=-1)
+        h_dot_d = torch.sum(high_noise_input * d, dim=-1)
+        a_dot_a = torch.sum(input_sequence * input_sequence, dim=-1)
+        a_dot_d = torch.sum(input_sequence * d, dim=-1)
+        d_dot_d = torch.sum(d * d, dim=-1)
 
-    numerator = h_dot_d * a_dot_a - h_dot_a * a_dot_d
-    denominator = h_dot_a * d_dot_d - h_dot_d * a_dot_d
-    t_per_position = numerator / (denominator + eps)
-    t_per_position = torch.nan_to_num(t_per_position, nan=0.5, posinf=0.5, neginf=0.5)
-    t_per_position = torch.clamp(t_per_position, 0.0, 1.0)
+        numerator = h_dot_d * a_dot_a - h_dot_a * a_dot_d
+        denominator = h_dot_a * d_dot_d - h_dot_d * a_dot_d
+        t_per_position = numerator / (denominator + eps)
+        t_per_position = torch.nan_to_num(t_per_position, nan=0.5, posinf=0.5, neginf=0.5)
+        t_per_position = torch.clamp(t_per_position, 0.0, 1.0)
+        sensitivity = torch.abs(h_dot_d)
 
-    combined_weights = weights * (torch.abs(h_dot_d) + eps)
+    combined_weights = weights * (sensitivity + eps)
     combined_weights = combined_weights / (combined_weights.sum(dim=1, keepdim=True) + eps)
     t_interior = (t_per_position * combined_weights).sum(dim=1)
     t_interior = torch.clamp(t_interior, 0.0, 1.0)

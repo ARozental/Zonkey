@@ -632,6 +632,45 @@ def test_mlm_share_mean():
         _restore(keep)
 
 
+def test_exact_arc_path_term():
+    """ARC_PATH_EXACT: at levels >= 1 the path term scores on the arc, so its fraction t must be found
+    on the arc. An answer on the way at a 110-degree move then scores about 0; with the chord's t
+    (the default) the true child's point lagged by up to 10 degrees and it did not."""
+    import math
+    import torch.nn.functional as F
+    from losses.reconstruction import calculate_reconstruction_loss
+    from utils.helper_functions import slerp
+    keep = _keep()
+    try:
+        _new_config()
+        torch.manual_seed(0)
+        B, L, D = 4, 5, 24
+        t_u = F.normalize(torch.randn(B, L, D), dim=-1)
+        side = torch.randn(B, L, D)
+        side = F.normalize(side - (side * t_u).sum(-1, keepdim=True) * t_u, dim=-1)
+        w = math.radians(110.0)
+        p_u = math.cos(w) * t_u + math.sin(w) * side
+        real, share = torch.ones(B, L), torch.ones(B, L)
+
+        def path(f, exact):
+            Config.ARC_PATH_EXACT = exact
+            answer = slerp(p_u, t_u, torch.full((B,), f)) * 3.0
+            progress = {}
+            torch.manual_seed(5)
+            calculate_reconstruction_loss(answer, real, t_u * 3.0, share, previous_denoised=p_u * 3.0, path_weight=1.0,
+                                          metric_out=progress)
+            return float(progress["path_ce"]), float(progress["path_t"])
+        for f in (0.3, 0.5, 0.7, 0.9):
+            ce_x, t_x = path(f, True)
+            ce_c, t_c = path(f, False)
+            assert ce_x < 1e-3 and abs(t_x - f) < 1e-3, (f, ce_x, t_x)
+            assert ce_c > ce_x + 0.05, (f, ce_c, ce_x, t_c)
+        ce_prev, t_prev = path(0.0, True)
+        assert abs(ce_prev - math.log(1 + 63)) < 0.05 and t_prev < 1e-3, (ce_prev, t_prev)
+    finally:
+        _restore(keep)
+
+
 def test_trainer_steps():
     from models.zonkey import PlZonkey, aggregate_leveled_losses, aggregate_progress
     keep = _keep()
@@ -684,6 +723,7 @@ if __name__ == "__main__":
     test_sharpened_sampling()
     test_coverage_skips_the_same_text()
     test_mlm_share_mean()
+    test_exact_arc_path_term()
     seen = test_trainer_steps()
     print("ok (6 trainer steps: loss/progress %s; level-1 loss of the estimates between the layers %s)" % (
         ", ".join("%.3f" % s[0] for s in seen), ", ".join("%.3f" % s[1] for s in seen)))

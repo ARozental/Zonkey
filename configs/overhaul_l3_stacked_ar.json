@@ -234,7 +234,7 @@
     "MAX_BOS_PROB": 0.99,
     "BOS_LOGIT_BAND": [
         0.001,
-        0.99
+        0.999
     ],
     "BOS_LOGIT_REG_WEIGHT": [
         0.002,
@@ -243,6 +243,7 @@
     "BOS_SAMPLE_LOGIT_SCALE": 2.0,
     "COVERAGE_SKIP_SAME_TEXT": true,
     "MLM_SHARE_MEAN": true,
+    "ARC_PATH_EXACT": true,
     "FF_ACTIVATION": "swiglu",
     "MUON_NEURON_NORM": true,
     "MUON_NEURON_BETA2": 0.95,

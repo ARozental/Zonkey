@@ -412,6 +412,10 @@ class Config:
     # the truth alone. A number or one per level; 0 = the truth alone. The flow loss, the FM pass and
     # the sampler are not touched.
     DDMM_PATH_WEIGHT = 0.0
+    # Levels >= 1: the path term's fraction t is found on the great-circle arc, where the term scores it
+    # (utils/helper_functions.arc_cosine_similarity_seq, exact_arc). False: on the chord, as before (up to
+    # 10 degrees off for a 110-degree move). Level 0 scores on the chord, where the chord's t is exact.
+    ARC_PATH_EXACT = False
     # Sampling: feed each step's estimate to the next step as the self-condition (per level).
     SAMPLE_SELF_COND = None
 
