@@ -109,30 +109,41 @@ def _logit(p):
 def bos_logit_band_penalty(logits, decided):
     """Config.BOS_LOGIT_BAND [p_lo, p_hi] (None = off): a soft band for the Splitter's boundary logits.
 
-    Outside it the sigmoid saturates and a boundary can no longer move (at 90k level 0's
-    non-boundary logits sat at -17.5 to -49, sigmoid slope 3e-8 to 5e-22). The penalty is
-    w_lo * (logit(p_lo) - z)^2 below the band and w_hi * (z - logit(p_hi))^2 above it, zero inside
-    (BOS_LOGIT_REG_WEIGHT = (w_lo, w_hi)), averaged over the positions the Splitter decides
-    (`decided`: on the text, not the forced first position, child starts only). Quadratic: no kink
-    at the edge and a pull that grows with the distance, so a saturated logit is brought back and
-    every logit has a resting place a little outside the band, where the pull of the losses
-    (falling with the sigmoid's slope) meets the penalty's. The weights are per position against
-    the boundary price, which pulls a non-boundary down by COMPRESSION_PENALTY * p(1 - p), about
-    0.0005-0.002 at p = 0.001. Returns (penalty, share of positions above, share below) or None."""
+    Outside it the sigmoid saturates and a boundary can no longer move. At 120k the non-boundary
+    logits sat at medians -29.5 / -56 / -175 (levels 0 / 1 / 2, down to -232) and the boundaries'
+    at +7.2 / +11.1 / +16.6. For an excess e beyond the edge (BOS_LOGIT_REG_WEIGHT = (w_lo, w_hi))
+    the penalty is w * e^2 within BOS_LOGIT_REG_DELTA d logits of the edge and w * d * (2e - d)
+    beyond (Huber), zero inside, averaged over the positions the Splitter decides (`decided`: on
+    the text, not the forced first position, child starts only). So the pull is 2 w e near the
+    band (no kink at the edge, a resting place a little outside it where the pull of the losses
+    meets the penalty's) and at most 2 w d far out: a pure square would have pulled a logit at -200
+    with 0.8 per position, through the Splitter's input into the level below's codes as well.
+    Far out the losses' own pull is nil (sigmoid slope e^-56 and below), so even the capped pull
+    sets the direction there. The weights are per position against the boundary price, which pulls
+    a non-boundary down by COMPRESSION_PENALTY * p(1 - p), about 0.0005-0.002 at p = 0.001.
+    Returns (penalty, share of positions above, share below, mean excess above, mean excess
+    below) or None."""
     band = getattr(Config, "BOS_LOGIT_BAND", None)
     if band is None:
         return None
     w_lo, w_hi = (float(w) for w in getattr(Config, "BOS_LOGIT_REG_WEIGHT", (0.002, 0.02)))
+    d = float(getattr(Config, "BOS_LOGIT_REG_DELTA", 1.0))
     z = logits.float()
     below = F.relu(_logit(float(band[0])) - z)
     above = F.relu(z - _logit(float(band[1])))
+
+    def huber(e):
+        return torch.where(e <= d, e.pow(2), d * (2.0 * e - d))
+
     m = decided.to(z.dtype)
     n = m.sum().clamp_min(1.0)
-    penalty = ((w_lo * below.pow(2) + w_hi * above.pow(2)) * m).sum() / n
+    penalty = ((w_lo * huber(below) + w_hi * huber(above)) * m).sum() / n
     with torch.no_grad():
-        share_above = ((above > 0).to(z.dtype) * m).sum() / n
-        share_below = ((below > 0).to(z.dtype) * m).sum() / n
-    return penalty, share_above, share_below
+        is_above, is_below = (above > 0).to(z.dtype) * m, (below > 0).to(z.dtype) * m
+        share_above, share_below = is_above.sum() / n, is_below.sum() / n
+        depth_above = (above * is_above).sum() / is_above.sum().clamp_min(1.0)
+        depth_below = (below * is_below).sum() / is_below.sum().clamp_min(1.0)
+    return penalty, share_above, share_below, depth_above, depth_below
 
 
 def missed_boundary(level):
@@ -400,6 +411,15 @@ class SegmentSplitter(nn.Module):
         return bos_probs * is_real_position, child_start
 
     @staticmethod
+    def sampling_probs(bos_probs, logits, is_real_position):
+        """The probabilities a training step draws its boundaries from: bos_probs itself, or, given
+        logits (Config.BOS_SAMPLE_LOGIT_SCALE s), sigmoid(s * z) on the text (no gradient)."""
+        if logits is None:
+            return bos_probs
+        scale = float(getattr(Config, "BOS_SAMPLE_LOGIT_SCALE", None) or 1.0)
+        return torch.sigmoid(scale * logits.detach().float()) * is_real_position
+
+    @staticmethod
     def window_bos_probs(bos_probs, original_position, window_is_real):
         """The windows' BOS probabilities exactly as forward() lays them out, from per-position
         ones: window token j is document position original_position[w, j]; 1 - 1e-6 past the text."""
@@ -427,13 +447,16 @@ class SegmentSplitter(nn.Module):
         batch_size, full_seq_len, _ = input_sequence.shape
 
         # BOS_LOGIT_BAND: the penalty on logits outside the band, kept for the layer to add to its
-        # losses (last_logit_band; None when off, without a gradient or under force_max_segments).
+        # losses (last_logit_band; None when off or under force_max_segments).
+        # BOS_SAMPLE_LOGIT_SCALE: see the sampling below.
         self.last_logit_band = None
-        band = (getattr(Config, "BOS_LOGIT_BAND", None) is not None and not self.force_max_segments
-                and torch.is_grad_enabled())
-        if band:
+        band = getattr(Config, "BOS_LOGIT_BAND", None) is not None and not self.force_max_segments
+        sample_scale = getattr(Config, "BOS_SAMPLE_LOGIT_SCALE", None)
+        sharpen = sample_scale is not None and not deterministic and not self.force_max_segments
+        logits = None
+        if band or sharpen:
             bos_probs, child_start, logits = self.bos_probabilities(input_sequence, is_real_position, with_logits=True)
-            if logits is not None:
+            if band and logits is not None:
                 decided = (is_real_position > 0.5).clone()
                 decided[:, 0] = False
                 if child_start is not None:
@@ -451,7 +474,16 @@ class SegmentSplitter(nn.Module):
         else:
             my_random = torch.rand_like(bos_probs)
         my_random[:, 0] = 0  # Forces the first token to be BOS
-        is_bos_by_random = my_random < bos_probs
+        # BOS_SAMPLE_LOGIT_SCALE s (None = sample from bos_probs, as always): the windows of this
+        # step are drawn from sigmoid(s * z), the classifier's own logit sharpened and without
+        # MAX_BOS_PROB's scale. Everything differentiable (existence, shares, the price, the patch
+        # and short-unit terms) still reads bos_probs; only which boundaries this step trains on
+        # changes. s = 2: p = 0.99 is taken with 0.9999, p = 0.001 with 1e-6, p = 0.5 stays 0.5. So
+        # a confident boundary is no longer skipped one time in 50-100 (the skipped unit's
+        # characters kept about 3% of their loss weight under SHARE_TOTAL_FLOOR 0.5, and the level
+        # above lost that child), and the band's floor at 0.001 does not cut words at random.
+        sample_probs = self.sampling_probs(bos_probs, logits if sharpen else None, is_real_position)
+        is_bos_by_random = my_random < sample_probs
         if child_start is not None:
             is_bos_by_random = is_bos_by_random & child_start
 

@@ -352,6 +352,8 @@ def compute_improved_coverage_loss(
     doc_ids: Optional[torch.Tensor] = None,
     memory_queue: Optional[torch.Tensor] = None,   # (Q, flat_dim) — already flattened + normalized
     memory_valid: Optional[torch.Tensor] = None,   # (Q,) bool, False for unfilled queue rows
+    content_ids: Optional[torch.Tensor] = None,    # (B,) content id per vector, < 0 = none
+    memory_ids: Optional[torch.Tensor] = None,     # (Q,) content ids of the queue rows
 ) -> torch.Tensor:
     """Document-aware nearest-neighbor entropy (KoLeo) loss.
 
@@ -401,6 +403,19 @@ def compute_improved_coverage_loss(
             invalid |= same_doc_mask
         else:
             invalid |= same_doc
+
+    # 3. Same text (content ids given): another window owning the very same text, e.g. " the" in
+    #    another document, is never a neighbour: the loss spreads distinct texts and does not push
+    #    the codes of one word apart (Config.COVERAGE_SKIP_SAME_TEXT). A negative id never matches.
+    if content_ids is not None:
+        q_ids = content_ids.reshape(-1).to(z.device)
+        if mem_size > 0:
+            m_ids = (memory_ids.reshape(-1).to(z.device) if memory_ids is not None
+                     else torch.full((mem_size,), -1, dtype=q_ids.dtype, device=z.device))
+            cand_ids = torch.cat([m_ids.to(q_ids.dtype), q_ids], dim=0)
+        else:
+            cand_ids = q_ids
+        invalid |= (q_ids.unsqueeze(1) >= 0) & (q_ids.unsqueeze(1) == cand_ids.unsqueeze(0))
 
     # Nearest neighbor on the unit sphere. KoLeo maximizes local distance by
     # minimizing -log(distance); average per sample rather than a batch-wide

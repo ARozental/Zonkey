@@ -289,7 +289,10 @@ class ProbabilisticAttention(nn.Module):
                 nothing that follows can change them (the encoder Decompressor,
                 Config.DECOMPRESSOR_ENCODER).
             queries_apart: with isolated_prefix, a position after the prefix reads the prefix and
-                itself, not the other positions after it (Config.DECOMPRESSOR_QUERIES_APART).
+                itself, not the other positions after it (Config.DECOMPRESSOR_QUERIES_APART). Under
+                XSA (below, every layer) no position's output keeps the part along its own value,
+                so what a query gets from "itself" is only a share of the weight: a sink that
+                scales its read of the prefix (its own state goes on through the residual).
         Returns:
             output
         """

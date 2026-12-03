@@ -454,13 +454,17 @@ def test_bos_logit_band():
         lo, hi = math.log(0.001 / 0.999), math.log(0.99 / 0.01)
         z = torch.tensor([[0.0, hi + 1.0, lo - 2.0, hi + 50.0, lo + 0.5]], requires_grad=True)
         decided = torch.tensor([[True, True, True, False, True]])
-        pen, above, below = bos_logit_band_penalty(z, decided)
-        assert abs(float(pen) - (0.02 * 1.0 + 0.002 * 4.0) / 4) < 1e-6, float(pen)
+        Config.BOS_LOGIT_REG_DELTA = 1.0
+        pen, above, below, d_above, d_below = bos_logit_band_penalty(z, decided)
+        # above: e = 1, within d: 0.02 * 1^2; below: e = 2, beyond d: 0.002 * 1 * (2 * 2 - 1)
+        assert abs(float(pen) - (0.02 * 1.0 + 0.002 * 3.0) / 4) < 1e-6, float(pen)
         assert abs(float(above) - 0.25) < 1e-6 and abs(float(below) - 0.25) < 1e-6
+        assert abs(float(d_above) - 1.0) < 1e-5 and abs(float(d_below) - 2.0) < 1e-5
         pen.backward()
         g = z.grad[0]
         assert g[0] == 0 and g[3] == 0 and g[4] == 0, g      # inside the band, or not decided
-        assert g[1] > 0 and g[2] < 0, g                       # back toward the band
+        assert abs(float(g[1]) - 2 * 0.02 * 1.0 / 4) < 1e-6   # 2 w e near the edge
+        assert abs(float(g[2]) + 2 * 0.002 * 1.0 / 4) < 1e-6  # capped at 2 w d far out
         texts = _texts(3)
         out = {}
         for band in (None, [0.001, 0.99]):
@@ -475,6 +479,7 @@ def test_bos_logit_band():
             reg = float(_t(out[False][2][l]["reg_bos_logit_loss"]))
             assert reg >= 0 and math.isfinite(reg), (l, reg)
             for k in ("metric_bos_logit_above_band", "metric_bos_logit_below_band"):
+                assert float(_t(out[False][2][l][k + "_depth"])) >= 0.0
                 assert 0.0 <= float(_t(out[False][2][l][k])) <= 1.0
     finally:
         _restore(keep)
@@ -549,6 +554,84 @@ def test_fake_words_take_their_extent_from_the_splitter():
         _restore(keep)
 
 
+def test_sharpened_sampling():
+    """Config.BOS_SAMPLE_LOGIT_SCALE: off, a step draws from bos_probs (the very tensor); s = 2, from
+    sigmoid(2 z) on the text, without the cap: p = 0.99 -> 0.9999, p = 0.001 -> 1e-6, 0.5 -> 0.5."""
+    import math
+    from models.zonkey import Zonkey, aggregate_progress
+    from splitter.segment_splitter import SegmentSplitter
+    keep = _keep()
+    try:
+        _new_config()
+        z = torch.tensor([[0.0, math.log(99.0), math.log(0.001 / 0.999), 3.0]])
+        real = torch.tensor([[1.0, 1.0, 1.0, 0.0]])
+        probs = torch.sigmoid(z) * 0.99 * real
+        assert SegmentSplitter.sampling_probs(probs, None, real) is probs
+        Config.BOS_SAMPLE_LOGIT_SCALE = 2.0
+        s = SegmentSplitter.sampling_probs(probs, z, real)[0]
+        assert abs(float(s[0]) - 0.5) < 1e-6 and abs(float(s[1]) - 0.9999) < 2e-5 and float(s[2]) < 2e-6 and float(s[3]) == 0.0, s
+        torch.manual_seed(0)
+        model = Zonkey(); model.train()
+        _, losses = model.forward({"full_texts": _texts(5)})
+        assert math.isfinite(float(aggregate_progress(losses)[0]))
+    finally:
+        _restore(keep)
+
+
+def test_coverage_skips_the_same_text():
+    """COVERAGE_SKIP_SAME_TEXT: a window owning the same text is never the nearest neighbour (batch
+    and queue); ids below 0 never match, not even each other."""
+    import math
+    from utils.helper_functions import compute_improved_coverage_loss
+    a = torch.tensor([1.0, 0.0])
+    a2 = torch.tensor([math.cos(0.02), math.sin(0.02)])           # the same word, nearly the same code
+    c = torch.tensor([0.0, 1.0])
+    z = torch.stack([a, a2, c]).view(3, 1, 2)
+    docs = torch.tensor([0, 1, 2])
+    plain = compute_improved_coverage_loss(z, doc_ids=docs)
+    same = compute_improved_coverage_loss(z, doc_ids=docs, content_ids=torch.tensor([7, 7, 9]))
+    none = compute_improved_coverage_loss(z, doc_ids=docs, content_ids=torch.tensor([-1, -1, 9]))
+    assert torch.allclose(none, plain)
+    d_ac, d_a2c = math.sqrt(2.0), math.sqrt(2.0 - 2.0 * math.sin(0.02))
+    want = (-math.log(d_ac) - math.log(d_a2c) - math.log(d_a2c)) / 3     # a -> c, a2 -> c, c -> a2
+    assert abs(float(same) - want) < 1e-5 and float(same) < float(plain), (float(same), want, float(plain))
+    q = torch.stack([a2, c])                                          # the queue holds a2 and c
+    with_q = compute_improved_coverage_loss(z[:1], doc_ids=docs[:1], memory_queue=q, memory_valid=torch.tensor([True, True]),
+                                            content_ids=torch.tensor([7]), memory_ids=torch.tensor([7, 9]))
+    assert abs(float(with_q) + math.log(d_ac)) < 1e-5, float(with_q)
+
+
+def test_mlm_share_mean():
+    """MLM_SHARE_MEAN: the share-weighted mean over the masked positions. With every share 1 it is
+    the old value; with every share 0.5 the old value doubles (the old divisor counted positions)."""
+    from models.zonkey import Zonkey
+    keep = _keep()
+    try:
+        _new_config()
+        torch.manual_seed(0)
+        model = Zonkey(); model.train()
+        lay = model.layers[0]
+        D, docs, T, B, L = Config.D_MODEL[0], 2, 24, 4, 8
+        doc_seq = lay.norm_tokens(torch.randn(docs, T, D))
+        pos = torch.zeros(B, L, 2, dtype=torch.long)
+        for w in range(B):
+            pos[w, :, 0] = w // 2
+            pos[w, :, 1] = (w % 2) * L + torch.arange(L)
+        windows = doc_seq[pos[..., 0], pos[..., 1]]
+        real = torch.ones(B, L)
+        out = {}
+        for flag in (False, True):
+            Config.MLM_SHARE_MEAN = flag
+            for share in (1.0, 0.5):
+                torch.manual_seed(3)
+                out[flag, share] = float(lay.calculate_mlm_loss(windows, real, torch.full((B, L), share), doc_seq,
+                                                                torch.ones(docs, T), pos, replacement_prob=0.5, num_negatives=10))
+        assert abs(out[True, 1.0] - out[False, 1.0]) < 1e-5 * max(1.0, out[False, 1.0]), out
+        assert abs(out[True, 0.5] - 2 * out[False, 0.5]) < 1e-5 * max(1.0, out[True, 0.5]), out
+    finally:
+        _restore(keep)
+
+
 def test_trainer_steps():
     from models.zonkey import PlZonkey, aggregate_leveled_losses, aggregate_progress
     keep = _keep()
@@ -598,6 +681,9 @@ if __name__ == "__main__":
     test_bos_logit_band()
     test_mlm_negatives_are_never_the_positive_itself()
     test_fake_words_take_their_extent_from_the_splitter()
+    test_sharpened_sampling()
+    test_coverage_skips_the_same_text()
+    test_mlm_share_mean()
     seen = test_trainer_steps()
     print("ok (6 trainer steps: loss/progress %s; level-1 loss of the estimates between the layers %s)" % (
         ", ".join("%.3f" % s[0] for s in seen), ", ".join("%.3f" % s[1] for s in seen)))

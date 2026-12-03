@@ -45,6 +45,10 @@ class Config:
     MAX_SEQ_LENGTHS = [16,32]
     COMPRESSION_PENALTY = [3,3] #trades off compression and quality
     COVERAGE_WEIGHT = [0.1,0.2]
+    # True: in the coverage (KoLeo) loss a window owning the same text (same content id) is never the
+    # nearest neighbour, so the loss spreads distinct texts instead of pushing the codes of one word
+    # apart. False: neighbours from other documents whatever their text, as before.
+    COVERAGE_SKIP_SAME_TEXT = False
     LEVEL_LOSS_WEIGHT = [1,1]
     WORKING_LEVEL_LOSS_WEIGHT = 1.0
     EPS = 1e-7
@@ -141,6 +145,10 @@ class Config:
     # exists; this flag only controls whether real estimates are fed (vs the null token).
     USE_SELF_COND = True
     MLM_WEIGHT = [0.0,2.0]
+    # True: the MLM losses are the share-weighted mean over the masked positions (as the reconstruction
+    # losses). False: the weighted sum over the number of masked positions, about the mean times
+    # 1 / (boundary rate * window length), which moves with the rate (calculate_mlm_loss).
+    MLM_SHARE_MEAN = False
     DIRTY_MLM_WEIGHT = [1.0, 1.0]
     DECODER_MLM_WEIGHT = [0.6, 0.4]
     EXISTS_WEIGHT = [0.05,0.05]
@@ -228,12 +236,19 @@ class Config:
     MAX_BOS_PROB = None
     # A soft band [p_lo, p_hi] for the Splitter's boundary logits z (sigmoid(z) before MAX_BOS_PROB's
     # scale); None = off. Outside the band the sigmoid saturates and the boundary cannot move any more.
-    # Penalty per decided position: w_lo * (logit(p_lo) - z)^2 below, w_hi * (z - logit(p_hi))^2
-    # above, zero inside, with BOS_LOGIT_REG_WEIGHT = (w_lo, w_hi); an extra loss term
+    # Penalty per decided position for an excess e beyond the band's edge: w * e^2 within
+    # BOS_LOGIT_REG_DELTA logits of the edge, w * d * (2e - d) beyond (the pull is capped at 2 w d),
+    # zero inside, with BOS_LOGIT_REG_WEIGHT = (w_lo, w_hi); an extra loss term
     # (level_k/reg_bos_logit_loss, outside loss/progress); level_k/metric_bos_logit_above_band and
-    # _below_band are the shares of positions outside (segment_splitter.bos_logit_band_penalty).
+    # _below_band are the shares of positions outside, *_depth their mean excess in logits
+    # (segment_splitter.bos_logit_band_penalty).
     BOS_LOGIT_BAND = None
     BOS_LOGIT_REG_WEIGHT = (0.002, 0.02)
+    BOS_LOGIT_REG_DELTA = 1.0
+    # Training draws each step's windows from sigmoid(s * z), the Splitter's logit sharpened by s and
+    # without MAX_BOS_PROB's scale; None = from the boundary probabilities themselves, as before.
+    # Existence, shares and every loss still read the probabilities (SegmentSplitter.forward).
+    BOS_SAMPLE_LOGIT_SCALE = None
     # The smallest existence a position can have: label, estimate and attention weight
     # (bos_probs_to_inferred_real_position). None = EPS (1e-7), as every run so far.
     EXISTENCE_MIN = None

@@ -1814,6 +1814,17 @@ class ZonkeyLayer(nn.Module):
         batch_size, seq_len, hidden_dim = input_sequence.shape
         doc_batch, doc_seq_len, _ = doc_sequences.shape
         device = input_sequence.device
+        # MLM_SHARE_MEAN: the loss is the share-weighted MEAN over the masked positions, like the
+        # reconstruction losses (sum of ce * share over the sum of the shares). False: the
+        # share-weighted sum over the NUMBER of masked positions, which counts every slot of a
+        # window, the text behind its unit included (shares ~0.01 there): the value is the mean
+        # times about 1 / (boundary rate * window length), about 1/4, and moves with the rate.
+        share_mean = bool(getattr(Config, "MLM_SHARE_MEAN", False))
+
+        def mlm_denominator(mask):
+            if share_mean:
+                return (splitter_existence_share * mask.float()).sum()
+            return mask.float().sum()
         
         # Masking is per child: with k tokens per child all k are masked together, and the
         # prediction is scored as a whole child (k = 1: per position, as before).
@@ -1903,6 +1914,8 @@ class ZonkeyLayer(nn.Module):
             # gathered_dot computes only the scored entries (positive first, then the negatives).
             sel = replace_mask.reshape(-1).nonzero().squeeze(1)
             denom = replace_mask.float().sum() + Config.EPS
+            if share_mean:
+                denom = splitter_existence_share.reshape(-1)[sel].sum() + Config.EPS
             if sel.numel() == 0:
                 return encoder_output_flat.sum() * 0.0
             q_norm = F.normalize(encoder_output_flat[sel], p=2, dim=-1)
@@ -1988,7 +2001,7 @@ class ZonkeyLayer(nn.Module):
             ce_loss = ce_loss.reshape(batch_size, seq_len)
             ce_loss = ce_loss * splitter_existence_share
             weighted_loss = ce_loss * replace_mask.float()
-            total_loss = weighted_loss.sum() / (replace_mask.float().sum() + Config.EPS)
+            total_loss = weighted_loss.sum() / (mlm_denominator(replace_mask) + Config.EPS)
             return total_loss
 
         # === Clean MLM path (no previous_denoised) ===
@@ -2008,7 +2021,7 @@ class ZonkeyLayer(nn.Module):
         
         weighted_loss = ce_loss * replace_mask.float()
         
-        total_loss = weighted_loss.sum() / (replace_mask.float().sum() + Config.EPS)
+        total_loss = weighted_loss.sum() / (mlm_denominator(replace_mask) + Config.EPS)
         
         return total_loss
     
@@ -2339,10 +2352,15 @@ class ZonkeyLayer(nn.Module):
         # after backward (PlZonkey.training_step -> push_clean_to_queue).
         clean_uniformity = None
         if Config.COVERAGE_WEIGHT[self.level] != 0:
+            # COVERAGE_SKIP_SAME_TEXT: a window with the same content id (same owned text) is never
+            # the nearest neighbour (utils/helper_functions.compute_improved_coverage_loss).
+            same_text = bool(getattr(Config, "COVERAGE_SKIP_SAME_TEXT", False)) and window_ids is not None
             clean_uniformity = compute_improved_coverage_loss(
                 clean_compressed, doc_ids=doc_ids,
                 memory_queue=self._drifting_queue,
                 memory_valid=self._drifting_queue.abs().amax(dim=-1) > 0,
+                content_ids=window_ids if same_text else None,
+                memory_ids=self._drifting_queue_ids if same_text else None,
             )
         self._pending_clean_for_queue = clean_compressed.detach()
         self._pending_ids_for_queue = window_ids.detach() if window_ids is not None else None
@@ -2636,6 +2654,8 @@ class ZonkeyLayer(nn.Module):
             losses["reg_bos_logit_loss"] = logit_band[0]
             losses["metric_bos_logit_above_band"] = logit_band[1]
             losses["metric_bos_logit_below_band"] = logit_band[2]
+            losses["metric_bos_logit_above_band_depth"] = logit_band[3]    # mean logits past the edge
+            losses["metric_bos_logit_below_band_depth"] = logit_band[4]
         if null_losses:
             losses["null_position_loss"] = total_position_loss
             losses["null_sequence_loss"] = total_sequence_loss

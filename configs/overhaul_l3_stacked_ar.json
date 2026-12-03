@@ -93,14 +93,14 @@
         32
     ],
     "MLM_WEIGHT": [
-        1.0,
-        1.0,
-        1.0
+        0.23,
+        0.26,
+        0.35
     ],
     "DIRTY_MLM_WEIGHT": [
-        1.0,
-        1.0,
-        1.0
+        0.23,
+        0.27,
+        0.33
     ],
     "DIRTY_RECONSTRUCTION_WEIGHT": [
         2.0,
@@ -240,6 +240,9 @@
         0.002,
         0.02
     ],
+    "BOS_SAMPLE_LOGIT_SCALE": 2.0,
+    "COVERAGE_SKIP_SAME_TEXT": true,
+    "MLM_SHARE_MEAN": true,
     "FF_ACTIVATION": "swiglu",
     "MUON_NEURON_NORM": true,
     "MUON_NEURON_BETA2": 0.95,
