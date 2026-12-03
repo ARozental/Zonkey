@@ -54,8 +54,11 @@ class LinearEncoder(nn.Module):
         self.sqrt_d = math.sqrt(Config.D_MODEL[level])
     
     def forward(self, x):
-        # x: [batch, seq_len, d_model]
-        
+        # x: [batch, seq_len, d_model] -> boundary probabilities [batch, seq_len]
+        return self.probs(self.logits(x))
+
+    def logits(self, x):
+        """The boundary logit z of every position [batch, seq_len] (before MAX_BOS_PROB's scale)."""
         # Apply transformer with linear attention (mask-based)
         # Create existence mask (all True for now, can be modified if needed)
         existence_mask = torch.ones(x.shape[0], x.shape[1], device=x.device, dtype=torch.bool)
@@ -81,22 +84,55 @@ class LinearEncoder(nn.Module):
         
         x = self.proj(x)
         logits = self.initial_bias+(x+self.bias)/self.sqrt_d
+        return logits.squeeze(-1)
+
+    def probs(self, logits):
         # MAX_BOS_PROB: the largest boundary probability (None: 1 - EPS). A scale, not a clamp:
         # the gradient to the logits keeps its shape below the cap. The decoding module's boundary
         # head uses the same setting (ZonkeyLayer.compute_bos_probability).
         top = getattr(Config, "MAX_BOS_PROB", None)
         if top is None:
-            x = torch.sigmoid(logits)*(1-Config.EPS) + Config.EPS
-        else:
-            x = torch.sigmoid(logits)*(float(top)-Config.EPS) + Config.EPS
-        x = x.squeeze(-1)
-        return x
+            return torch.sigmoid(logits)*(1-Config.EPS) + Config.EPS
+        return torch.sigmoid(logits)*(float(top)-Config.EPS) + Config.EPS
 
 def _per_level(value, level, default):
     """A config value that may be one number or a list with one entry per level."""
     if isinstance(value, (list, tuple)):
         value = value[level] if level < len(value) else value[-1]
     return default if value is None else float(value)
+
+
+def _logit(p):
+    return math.log(p / (1.0 - p))
+
+
+def bos_logit_band_penalty(logits, decided):
+    """Config.BOS_LOGIT_BAND [p_lo, p_hi] (None = off): a soft band for the Splitter's boundary logits.
+
+    Outside it the sigmoid saturates and a boundary can no longer move (at 90k level 0's
+    non-boundary logits sat at -17.5 to -49, sigmoid slope 3e-8 to 5e-22). The penalty is
+    w_lo * (logit(p_lo) - z)^2 below the band and w_hi * (z - logit(p_hi))^2 above it, zero inside
+    (BOS_LOGIT_REG_WEIGHT = (w_lo, w_hi)), averaged over the positions the Splitter decides
+    (`decided`: on the text, not the forced first position, child starts only). Quadratic: no kink
+    at the edge and a pull that grows with the distance, so a saturated logit is brought back and
+    every logit has a resting place a little outside the band, where the pull of the losses
+    (falling with the sigmoid's slope) meets the penalty's. The weights are per position against
+    the boundary price, which pulls a non-boundary down by COMPRESSION_PENALTY * p(1 - p), about
+    0.0005-0.002 at p = 0.001. Returns (penalty, share of positions above, share below) or None."""
+    band = getattr(Config, "BOS_LOGIT_BAND", None)
+    if band is None:
+        return None
+    w_lo, w_hi = (float(w) for w in getattr(Config, "BOS_LOGIT_REG_WEIGHT", (0.002, 0.02)))
+    z = logits.float()
+    below = F.relu(_logit(float(band[0])) - z)
+    above = F.relu(z - _logit(float(band[1])))
+    m = decided.to(z.dtype)
+    n = m.sum().clamp_min(1.0)
+    penalty = ((w_lo * below.pow(2) + w_hi * above.pow(2)) * m).sum() / n
+    with torch.no_grad():
+        share_above = ((above > 0).to(z.dtype) * m).sum() / n
+        share_below = ((below > 0).to(z.dtype) * m).sum() / n
+    return penalty, share_above, share_below
 
 
 def missed_boundary(level):
@@ -144,6 +180,7 @@ class SegmentSplitter(nn.Module):
         else:
             self.max_sentences_per_doc = max(1, max_num_sentences // max(1, int(Config.BATCH_SIZE)))
         self.force_max_segments = False
+        self.last_logit_band = None   # set by forward (Config.BOS_LOGIT_BAND)
 
         self.bos_classifier = LinearEncoder(self.d_model, level)
 
@@ -337,11 +374,18 @@ class SegmentSplitter(nn.Module):
         
         return is_bos_extra
 
-    def bos_probabilities(self, input_sequence, is_real_position):
+    def bos_probabilities(self, input_sequence, is_real_position, with_logits=False):
         """Per-position BOS probabilities [batch, seq_len] (the first position certain, only child
-        starts at k > 1, 0 on padding) and the child-start mask (None at k = 1)."""
+        starts at k > 1, 0 on padding) and the child-start mask (None at k = 1). with_logits: also
+        the classifier's logits (None for a classifier without them)."""
         full_seq_len = input_sequence.shape[1]
-        bos_probs = self.bos_classifier(input_sequence)   # [batch, full_seq_len]
+        logits = None
+        clf = self.bos_classifier
+        if with_logits and hasattr(clf, "logits") and hasattr(clf, "probs"):
+            logits = clf.logits(input_sequence)
+            bos_probs = clf.probs(logits)
+        else:
+            bos_probs = clf(input_sequence)   # [batch, full_seq_len]
         if self.force_max_segments:
             bos_probs = torch.ones_like(bos_probs)
         bos_probs[:, 0] = 1
@@ -351,6 +395,8 @@ class SegmentSplitter(nn.Module):
             # Boundaries only between children: the other tokens of a child never start a window.
             child_start = (torch.arange(full_seq_len, device=bos_probs.device) % self.k == 0).unsqueeze(0)
             bos_probs = torch.where(child_start, bos_probs, torch.full_like(bos_probs, Config.EPS))
+        if with_logits:
+            return bos_probs * is_real_position, child_start, logits
         return bos_probs * is_real_position, child_start
 
     @staticmethod
@@ -380,7 +426,21 @@ class SegmentSplitter(nn.Module):
     def forward(self, input_sequence, is_real_position, deterministic=False, input_tokens=None):
         batch_size, full_seq_len, _ = input_sequence.shape
 
-        bos_probs, child_start = self.bos_probabilities(input_sequence, is_real_position)
+        # BOS_LOGIT_BAND: the penalty on logits outside the band, kept for the layer to add to its
+        # losses (last_logit_band; None when off, without a gradient or under force_max_segments).
+        self.last_logit_band = None
+        band = (getattr(Config, "BOS_LOGIT_BAND", None) is not None and not self.force_max_segments
+                and torch.is_grad_enabled())
+        if band:
+            bos_probs, child_start, logits = self.bos_probabilities(input_sequence, is_real_position, with_logits=True)
+            if logits is not None:
+                decided = (is_real_position > 0.5).clone()
+                decided[:, 0] = False
+                if child_start is not None:
+                    decided = decided & child_start
+                self.last_logit_band = bos_logit_band_penalty(logits, decided)
+        else:
+            bos_probs, child_start = self.bos_probabilities(input_sequence, is_real_position)
 
         device = input_sequence.device
         max_sentence_length = self.max_sentence_length

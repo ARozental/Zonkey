@@ -19,13 +19,13 @@ import torch.distributed as dist
 # without training anything (avg_bos_prob is .detach()'d).
 METRIC_LOSS_KEYS = frozenset({"avg_bos_prob"})
 
-# Terms added on top of a level's mean (the autoregressive losses, Config.AR_WEIGHT, and the
-# existence loss of the estimates read between the Denoiser's layers, Config.EXISTENCE_PER_LAYER):
-# they are divided by the number of the level's other terms, the coefficient a term inside the
-# mean has, but do not enter the mean's count, and they are left out of loss/progress. So every
-# other term keeps exactly the weight it has without them, and loss/progress of a run with them
-# is the same sum as in a run without.
-EXTRA_LOSS_PREFIXES = ("ar_", "layer_")
+# Terms added on top of a level's mean (the autoregressive losses, Config.AR_WEIGHT, the
+# existence loss of the estimates read between the Denoiser's layers, Config.EXISTENCE_PER_LAYER,
+# and regularizers, "reg_", e.g. Config.BOS_LOGIT_BAND): they are divided by the number of the
+# level's other terms, the coefficient a term inside the mean has, but do not enter the mean's
+# count, and they are left out of loss/progress. So every other term keeps exactly the weight it
+# has without them, and loss/progress of a run with them is the same sum as in a run without.
+EXTRA_LOSS_PREFIXES = ("ar_", "layer_", "reg_")
 
 
 def _eager_stacks():

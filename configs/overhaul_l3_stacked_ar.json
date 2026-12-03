@@ -232,6 +232,14 @@
     ],
     "MISSED_BOUNDARY": 0.0,
     "MAX_BOS_PROB": 0.99,
+    "BOS_LOGIT_BAND": [
+        0.001,
+        0.99
+    ],
+    "BOS_LOGIT_REG_WEIGHT": [
+        0.002,
+        0.02
+    ],
     "FF_ACTIVATION": "swiglu",
     "MUON_NEURON_NORM": true,
     "MUON_NEURON_BETA2": 0.95,

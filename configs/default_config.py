@@ -226,6 +226,14 @@ class Config:
     # of a window's existence passes every boundary wherever boundary probabilities are read
     # (sampling, the Compressor, the shares, the existence label and estimate, generation).
     MAX_BOS_PROB = None
+    # A soft band [p_lo, p_hi] for the Splitter's boundary logits z (sigmoid(z) before MAX_BOS_PROB's
+    # scale); None = off. Outside the band the sigmoid saturates and the boundary cannot move any more.
+    # Penalty per decided position: w_lo * (logit(p_lo) - z)^2 below, w_hi * (z - logit(p_hi))^2
+    # above, zero inside, with BOS_LOGIT_REG_WEIGHT = (w_lo, w_hi); an extra loss term
+    # (level_k/reg_bos_logit_loss, outside loss/progress); level_k/metric_bos_logit_above_band and
+    # _below_band are the shares of positions outside (segment_splitter.bos_logit_band_penalty).
+    BOS_LOGIT_BAND = None
+    BOS_LOGIT_REG_WEIGHT = (0.002, 0.02)
     # The smallest existence a position can have: label, estimate and attention weight
     # (bos_probs_to_inferred_real_position). None = EPS (1e-7), as every run so far.
     EXISTENCE_MIN = None

@@ -430,6 +430,125 @@ def test_padding_label_is_reachable():
         _restore(keep)
 
 
+def test_bos_logit_band():
+    """Config.BOS_LOGIT_BAND: off, the Splitter's probabilities are the old ones bit for bit and no
+    term is added; on, the penalty is zero inside the band and quadratic outside, only on decided
+    positions, its gradient points back into the band, and loss/progress does not change."""
+    import math
+    from models.zonkey import Zonkey, aggregate_progress, aggregate_leveled_losses
+    from splitter.segment_splitter import bos_logit_band_penalty
+    keep = _keep()
+    try:
+        _new_config()
+        torch.manual_seed(0)
+        model = Zonkey(); model.train()
+        clf = model.layers[1].segment_splitter.bos_classifier
+        x = torch.randn(3, 10, Config.D_MODEL[1])
+        for top in (None, 0.99):
+            Config.MAX_BOS_PROB = top
+            assert torch.equal(clf(x), clf.probs(clf.logits(x)))
+        Config.BOS_LOGIT_BAND = None
+        assert bos_logit_band_penalty(torch.zeros(1, 4), torch.ones(1, 4, dtype=torch.bool)) is None
+        Config.BOS_LOGIT_BAND = [0.001, 0.99]
+        Config.BOS_LOGIT_REG_WEIGHT = [0.002, 0.02]
+        lo, hi = math.log(0.001 / 0.999), math.log(0.99 / 0.01)
+        z = torch.tensor([[0.0, hi + 1.0, lo - 2.0, hi + 50.0, lo + 0.5]], requires_grad=True)
+        decided = torch.tensor([[True, True, True, False, True]])
+        pen, above, below = bos_logit_band_penalty(z, decided)
+        assert abs(float(pen) - (0.02 * 1.0 + 0.002 * 4.0) / 4) < 1e-6, float(pen)
+        assert abs(float(above) - 0.25) < 1e-6 and abs(float(below) - 0.25) < 1e-6
+        pen.backward()
+        g = z.grad[0]
+        assert g[0] == 0 and g[3] == 0 and g[4] == 0, g      # inside the band, or not decided
+        assert g[1] > 0 and g[2] < 0, g                       # back toward the band
+        texts = _texts(3)
+        out = {}
+        for band in (None, [0.001, 0.99]):
+            Config.BOS_LOGIT_BAND = band
+            torch.manual_seed(7)
+            _, losses = model.forward({"full_texts": texts})
+            out[band is None] = (float(aggregate_progress(losses)[0]), float(aggregate_leveled_losses(losses)[0]), losses)
+        assert out[True][0] == out[False][0], (out[True][0], out[False][0])
+        assert out[False][1] >= out[True][1]
+        for l in range(3):
+            assert "reg_bos_logit_loss" not in out[True][2][l]
+            reg = float(_t(out[False][2][l]["reg_bos_logit_loss"]))
+            assert reg >= 0 and math.isfinite(reg), (l, reg)
+            for k in ("metric_bos_logit_above_band", "metric_bos_logit_below_band"):
+                assert 0.0 <= float(_t(out[False][2][l][k])) <= 1.0
+    finally:
+        _restore(keep)
+
+
+def test_mlm_negatives_are_never_the_positive_itself():
+    """At level 0 a position with the target's character holds the target's very vector: the MLM
+    redraws such a negative. Without content ids the draws are exactly the old loop's."""
+    from models.zonkey import Zonkey
+    from models.zonkey_layer import draw_mlm_negatives
+    torch.manual_seed(0)
+    P = 400
+    probs = torch.ones(P) / P
+    content = torch.randint(0, 5, (P,))            # five "characters", some 80 copies of each
+    content[::7] = -1                              # no content: never a collision by content
+    pos = torch.randint(0, P, (50,))
+    s, left = draw_mlm_negatives(probs, pos, 100, content)
+    tgt = content[pos][:, None]
+    assert not left.any() and not (s == pos[:, None]).any()
+    assert not ((tgt >= 0) & (content[s] == tgt)).any()
+    torch.manual_seed(1)
+    s1, _ = draw_mlm_negatives(probs, pos, 100)
+    torch.manual_seed(1)
+    s2 = torch.multinomial(probs, 50 * 100, replacement=True).reshape(50, 100)
+    c = s2 == pos.unsqueeze(1)
+    while c.any():
+        s2[c] = torch.multinomial(probs, int(c.sum().item()), replacement=True)
+        c = s2 == pos.unsqueeze(1)
+    assert torch.equal(s1, s2)
+    _, left3 = draw_mlm_negatives(probs, pos[:3], 10, torch.zeros(P, dtype=torch.long))
+    assert left3.all()                             # one character everywhere: nothing to draw
+    keep = _keep()
+    try:
+        _new_config()
+        torch.manual_seed(0)
+        model = Zonkey(); model.train()
+        texts = torch.full((Config.BATCH_SIZE, Config.MAX_DOC_LENGTHS[0]), 101)   # "eeee..."
+        _, losses = model.forward({"full_texts": texts})
+        # every negative would be the target itself: none is left, the MLM has nothing to get wrong
+        assert float(_t(losses[0]["clean_mlm_loss"])) < 1e-3, float(_t(losses[0]["clean_mlm_loss"]))
+    finally:
+        _restore(keep)
+
+
+def test_fake_words_take_their_extent_from_the_splitter():
+    from models.zonkey import Zonkey
+    keep = _keep()
+    try:
+        _new_config()
+        Config.NUM_FAKE_NEGATIVES = [4, 0, 0]
+        torch.manual_seed(0)
+        model = Zonkey(); model.train()
+        lay = model.layers[0]
+        calls = {"splitter": 0, "head": 0}
+        sp_orig, head_orig = lay.segment_splitter.bos_probabilities, lay.compute_bos_probability
+
+        def sp(x, real, *a, **kw):
+            if not torch.is_grad_enabled() and x.shape[0] == 4:
+                calls["splitter"] += 1
+            return sp_orig(x, real, *a, **kw)
+
+        def head(v):
+            if not torch.is_grad_enabled() and v.shape[0] == 4:
+                calls["head"] += 1
+            return head_orig(v)
+
+        lay.segment_splitter.bos_probabilities = sp
+        lay.compute_bos_probability = head
+        model.forward({"full_texts": _texts(4)})
+        assert calls["splitter"] >= 1 and calls["head"] == 0, calls
+    finally:
+        _restore(keep)
+
+
 def test_trainer_steps():
     from models.zonkey import PlZonkey, aggregate_leveled_losses, aggregate_progress
     keep = _keep()
@@ -476,6 +595,9 @@ if __name__ == "__main__":
     test_the_ar_pass_and_generation_are_unchanged_in_kind()
     test_max_bos_prob()
     test_padding_label_is_reachable()
+    test_bos_logit_band()
+    test_mlm_negatives_are_never_the_positive_itself()
+    test_fake_words_take_their_extent_from_the_splitter()
     seen = test_trainer_steps()
     print("ok (6 trainer steps: loss/progress %s; level-1 loss of the estimates between the layers %s)" % (
         ", ".join("%.3f" % s[0] for s in seen), ", ".join("%.3f" % s[1] for s in seen)))

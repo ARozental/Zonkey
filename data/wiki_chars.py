@@ -142,7 +142,12 @@ def create_dataloader(
         batch_size=batch_size,
         shuffle=shuffle if sampler is None else False,
         sampler=sampler,
-        drop_last=sampler is not None,
+        # A training pass ends in a whole batch: one GPU used to end each pass with the remainder
+        # (6,087,423 articles in batches of 30: a batch of 3, a full optimizer step on 3 documents).
+        # In the paper's run (batches of 38, a last batch of 13) the boundary rates moved right after
+        # that step (paper_v2 RESULTS.md, H1c; cause not established). Loaders that keep the order
+        # (shuffle False) still read every document.
+        drop_last=sampler is not None or bool(shuffle),
         num_workers=num_workers,
         persistent_workers=(num_workers > 0),
         pin_memory=True,

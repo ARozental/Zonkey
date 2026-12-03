@@ -43,6 +43,33 @@ def _level_value(name: str, level: int, default=0.0):
     return values[level]
 
 
+def draw_mlm_negatives(sample_probs, positive_ix, num_negatives, content=None, rounds=64):
+    """The MLM's random negatives: num_negatives document positions per positive, drawn from
+    sample_probs [positions], none at the positive's own position and, given content [positions]
+    (an id per position, < 0 = none), none holding the positive's content: at level 0 every
+    position of the same character holds the very same vector, so it would be the positive itself
+    (a space, about one character in six, drew some 16 copies of the target among 100 negatives).
+    Colliding draws are redrawn, at most `rounds` times. Returns (sampled [n, num_negatives], left
+    [n, num_negatives]: draws still colliding, for the caller to mask)."""
+    n = positive_ix.shape[0]
+    sampled = torch.multinomial(sample_probs, n * num_negatives, replacement=True).reshape(n, num_negatives)
+    target = None if content is None else content[positive_ix].unsqueeze(1)
+
+    def collisions(s):
+        c = s == positive_ix.unsqueeze(1)
+        if target is not None:
+            c = c | ((target >= 0) & (content[s] == target))
+        return c
+
+    collision = collisions(sampled)
+    for _ in range(rounds):
+        if not bool(collision.any()):
+            break
+        sampled[collision] = torch.multinomial(sample_probs, int(collision.sum().item()), replacement=True)
+        collision = collisions(sampled)
+    return sampled, collision
+
+
 @contextlib.contextmanager
 def _frozen_parameters(module: nn.Module):
     """Temporarily stop gradients into `module`'s parameters (not into its inputs)."""
@@ -1777,8 +1804,11 @@ class ZonkeyLayer(nn.Module):
         fake_negatives=None,
         previous_denoised=None,
         full_reconstruction_ratio=0.85,
-        use_compressor=False
+        use_compressor=False,
+        doc_content_ids=None
         ):
+        # doc_content_ids [docs, T]: what each document position holds (the characters at level 0);
+        # a negative holding the target's content is redrawn (see draw_mlm_negatives).
         if self.level == 1: #move to config, keep compatible with reconstruction
             full_reconstruction_ratio = 0.85
         batch_size, seq_len, hidden_dim = input_sequence.shape
@@ -1859,6 +1889,9 @@ class ZonkeyLayer(nn.Module):
         
         encoder_output_flat = encoder_output.reshape(-1, hidden_dim)
         original_position_flat = original_position.reshape(-1, 2)
+        content_flat = None
+        if doc_content_ids is not None and k == 1:
+            content_flat = doc_content_ids.reshape(-1).to(device)
 
         fake_neg_norm = None
         if fake_negatives is not None and fake_negatives.shape[0] > 0:
@@ -1877,16 +1910,14 @@ class ZonkeyLayer(nn.Module):
             pos_ix = original_position_flat[sel, 0] * doc_seq_len + original_position_flat[sel, 1]
             sample_probs = doc_mask.float()
             sample_probs = sample_probs / (sample_probs.sum() + Config.EPS)
-            sampled = torch.multinomial(sample_probs, sel.numel() * num_negatives, replacement=True
-                                        ).reshape(sel.numel(), num_negatives)
-            collision = sampled == pos_ix.unsqueeze(1)
-            while collision.any():
-                sampled[collision] = torch.multinomial(sample_probs, int(collision.sum().item()), replacement=True)
-                collision = sampled == pos_ix.unsqueeze(1)
+            sampled, left = draw_mlm_negatives(sample_probs, pos_ix, num_negatives, content_flat)
             sims = gathered_dot(q_norm, targets_norm, torch.cat([pos_ix.unsqueeze(1), sampled], dim=1))
             if fake_neg_norm is not None:
                 sims = torch.cat([sims, q_norm @ fake_neg_norm.T], dim=1)
             logits = 2 * torch.atanh(torch.clamp(sims, min=Config.EPS - 1, max=1 - Config.EPS))
+            if bool(left.any()):     # no other candidate was found: such a negative scores nothing
+                logits = torch.cat([logits[:, :1], logits[:, 1:1 + num_negatives].masked_fill(left, -1e4),
+                                    logits[:, 1 + num_negatives:]], dim=1)
             ce = F.cross_entropy(logits, torch.zeros(sel.numel(), dtype=torch.long, device=device), reduction='none')
             return (ce * splitter_existence_share.reshape(-1)[sel]).sum() / denom
 
@@ -1902,18 +1933,9 @@ class ZonkeyLayer(nn.Module):
         sample_probs = doc_mask.float()
         sample_probs = sample_probs / (sample_probs.sum() + Config.EPS)
         
-        # Draw all negatives as a flat batch (avoids expanding sample_probs to N_queries x doc_total)
-        sampled_indices = torch.multinomial(
-            sample_probs, N_queries * num_negatives, replacement=True
-        ).reshape(N_queries, num_negatives)
-        
-        # Fix collisions where negative == positive (loop until none remain)
-        positive_indices_exp = positive_indices.unsqueeze(1)
-        collision_mask = (sampled_indices == positive_indices_exp)
-        while collision_mask.any():
-            num_collisions = collision_mask.sum().item()
-            sampled_indices[collision_mask] = torch.multinomial(sample_probs, num_collisions, replacement=True)
-            collision_mask = (sampled_indices == positive_indices_exp)
+        # Draw all negatives as a flat batch (avoids expanding sample_probs to N_queries x doc_total);
+        # a negative at the positive's own position (or with its content) is redrawn.
+        sampled_indices, left = draw_mlm_negatives(sample_probs, positive_indices, num_negatives, content_flat)
 
         # Compute full similarity matrix: (N_queries, doc_total) — much smaller than
         # gathering (N_queries, num_neg, hidden) and doing elementwise multiply+sum.
@@ -1921,6 +1943,8 @@ class ZonkeyLayer(nn.Module):
         pos_sim = full_sim[torch.arange(N_queries, device=device), positive_indices]
         neg_sim = torch.gather(full_sim, 1, sampled_indices)
         del full_sim
+        if bool(left.any()):
+            neg_sim = neg_sim.masked_fill(left, -1.0)
 
         # Pre-normalize fake negatives if present (used in both dirty and clean paths)
         fake_neg_norm = None
@@ -1999,9 +2023,13 @@ class ZonkeyLayer(nn.Module):
                          window_ids: Optional[torch.Tensor] = None,
                          child_ids: Optional[torch.Tensor] = None,
                          upward_is_real: Optional[torch.Tensor] = None,
+                         doc_token_ids: Optional[torch.Tensor] = None,
                          ) -> torch.Tensor:
         # window_ids [windows]: content id of each window (this level's codes).
         # child_ids [docs, T]: content id of each input position (None at level 0).
+        # doc_token_ids [docs, T]: the characters at level 0 (None above): two positions with the
+        # same character hold the very same input vector, so the MLM never takes one as a negative
+        # of the other.
         # upward_is_real [windows, L]: existence for the codes passed up (forward,
         # Config.ONE_LEVEL_GRADIENTS); None: the codes passed up are clean_compressed itself.
         input_sequence = self.norm_tokens(input_sequence)
@@ -2018,7 +2046,8 @@ class ZonkeyLayer(nn.Module):
                     original_position,
                     replacement_prob=0.2,
                     num_negatives=100,
-                    fake_negatives=fake_negatives
+                    fake_negatives=fake_negatives,
+                    doc_content_ids=doc_token_ids
                 )
             mlm_loss_c = self.calculate_mlm_loss(
                     input_sequence,
@@ -2030,7 +2059,8 @@ class ZonkeyLayer(nn.Module):
                     replacement_prob=0.2,
                     num_negatives=100,
                     fake_negatives=fake_negatives,
-                    use_compressor=True
+                    use_compressor=True,
+                    doc_content_ids=doc_token_ids
                 )
             mlm_loss = (mlm_loss + mlm_loss_c) / 2
 
@@ -2294,6 +2324,7 @@ class ZonkeyLayer(nn.Module):
                 replacement_prob=0.2,
                 num_negatives=100,
                 fake_negatives=fake_negatives,
+                doc_content_ids=doc_token_ids,
             )
 
         # Coverage loss: encourages spread of compressed vectors on the sphere. Only the
@@ -2331,7 +2362,11 @@ class ZonkeyLayer(nn.Module):
             pos_expanded = pos_range.unsqueeze(0).expand(num_fake, -1)
             chimeric_input = input_sequence[perm, pos_expanded]
             with torch.no_grad():
-                chimeric_bos_probs = self.compute_bos_probability(chimeric_input)
+                # The fake word's extent, like every real window's, from the Splitter. (Until
+                # 2026-12-03 it came from the decoding module's boundary head, which is trained on
+                # the Denoiser's output, not on input vectors.)
+                chimeric_bos_probs, _ = self.segment_splitter.bos_probabilities(
+                    chimeric_input, torch.ones(num_fake, seq_len_c, device=device, dtype=chimeric_input.dtype))
                 chimeric_is_real = self.bos_probs_to_inferred_real_position(chimeric_bos_probs)
                 chimeric_compressed = self.compress(chimeric_input, chimeric_is_real)
                 fake_negatives_for_upper = chimeric_compressed.view(num_fake, -1).detach()
@@ -2476,6 +2511,7 @@ class ZonkeyLayer(nn.Module):
             is_real_doc_position_boolean,
             input_tokens=token_ids,
         )
+        logit_band = self.segment_splitter.last_logit_band   # Config.BOS_LOGIT_BAND, else None
 
         is_real_inferred = self.bos_probs_to_inferred_real_position(all_sentence_bos_probs) #with learning on the bos probs
         # MISSED_BOUNDARY: the decoding module's existence label is built as if every boundary were
@@ -2543,7 +2579,8 @@ class ZonkeyLayer(nn.Module):
             fake_negatives=fake_negatives,
             window_ids=window_ids,
             child_ids=child_ids,
-            upward_is_real=upward_is_real)
+            upward_is_real=upward_is_real,
+            doc_token_ids=token_ids if self.level == 0 else None)
         if mlm_only:
             return None, None, None, losses, None, None, None, None, None
 
@@ -2593,6 +2630,12 @@ class ZonkeyLayer(nn.Module):
 
         losses["patch_loss"] = patch_loss*10
         losses["short_sentence_loss"] = short_sentence_loss*10
+        if logit_band is not None:
+            # Config.BOS_LOGIT_BAND: "reg_" is an extra term (models/zonkey.py EXTRA_LOSS_PREFIXES):
+            # it does not change the other terms' weights and stays out of loss/progress.
+            losses["reg_bos_logit_loss"] = logit_band[0]
+            losses["metric_bos_logit_above_band"] = logit_band[1]
+            losses["metric_bos_logit_below_band"] = logit_band[2]
         if null_losses:
             losses["null_position_loss"] = total_position_loss
             losses["null_sequence_loss"] = total_sequence_loss
