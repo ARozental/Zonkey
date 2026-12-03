@@ -180,9 +180,9 @@ python -c "from datasets import load_dataset; load_dataset('wikimedia/wikipedia'
 python scripts/train.py --param_file configs/overhaul_l3_stacked_ar.json
 ```
 
-- Three levels with token widths 128, 512 and 1024 (184M parameters), with next-code prediction at
+- Three levels with token widths 128, 512 and 1024 (185M parameters), with next-code prediction at
   the two upper levels. All levels train jointly from scratch.
-- Sized for one 32 GB GPU: 30 documents per step, about 30 GB at the peak and about 1,300 steps
+- Sized for one 32 GB GPU: 30 documents per step, about 30 GB at the peak and about 1,050 steps
   per hour on an RTX 5090. Add `--calibrate` to run the worst-case batch first and stop if it does
   not fit.
 - A checkpoint is written to `checkpoints/<run>/` every 10,000 steps; continue from one with
