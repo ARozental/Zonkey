@@ -188,29 +188,50 @@ class PlZonkey(pl.LightningModule):
     def _resync_parameters(self, log_step):
         """Every DDP_RESYNC_EVERY_N_STEPS: the largest absolute difference between any rank's
         parameters and rank 0's (ddp/param_spread; identical steps on identical gradients should
-        give 0 or rounding), then rank 0's parameters on every rank. The optimizer buffers are
-        not copied: they are built from the same averaged gradients."""
+        give 0 or rounding), then rank 0's parameters on every rank. Bucketed into 64 MiB chunks
+        so resync allocates ~0.12 GiB instead of 2x full model size (~2 GiB). The optimizer buffers
+        are not copied: they are built from the same averaged gradients."""
         every = int(getattr(Config, "DDP_RESYNC_EVERY_N_STEPS", 0) or 0)
         world = self._world()
         if world <= 1 or every <= 0 or int(self.global_step) <= 0 or int(self.global_step) % every != 0:
             return
         params = list(self.model.parameters())
-        own = torch.cat([p.detach().reshape(-1).float() for p in params])
-        ref = own.clone()
-        dist.broadcast(ref, src=0)
-        spread = (own - ref).abs().max().reshape(1)
-        dist.all_reduce(spread, op=dist.ReduceOp.MAX)
-        if not self._is_rank_zero():
-            offset = 0
-            for p in params:
-                n = p.numel()
-                p.copy_(ref[offset:offset + n].view_as(p))
-                offset += n
-        else:
+        bucket_limit = 16 * 1024 * 1024  # 16M fp32 elements = 64 MiB per buffer
+        bucket = []
+        bucket_elems = 0
+        max_spread = params[0].new_zeros((1,), dtype=torch.float32)
+
+        def flush_resync():
+            nonlocal max_spread
+            if not bucket:
+                return
+            own = torch.cat([p.detach().reshape(-1).float() for p in bucket])
+            ref = own.clone()
+            dist.broadcast(ref, src=0)
+            local_max = (own - ref).abs().max().reshape(1)
+            max_spread = torch.maximum(max_spread, local_max)
+            if not self._is_rank_zero():
+                offset = 0
+                for p in bucket:
+                    n = p.numel()
+                    p.copy_(ref[offset:offset + n].view_as(p))
+                    offset += n
+            bucket.clear()
+
+        for p in params:
+            n = p.numel()
+            if bucket and bucket_elems + n > bucket_limit:
+                flush_resync()
+                bucket_elems = 0
+            bucket.append(p)
+            bucket_elems += n
+        flush_resync()
+        dist.all_reduce(max_spread, op=dist.ReduceOp.MAX)
+        if self._is_rank_zero():
             print(f"ddp: step {int(self.global_step)}, largest parameter difference between the {world} ranks "
-                  f"before copying rank 0's: {float(spread.item()):.3e}")
+                  f"before copying rank 0's: {float(max_spread.item()):.3e}")
             if self.tb_writer is not None:
-                self.tb_writer.add_scalar("ddp/param_spread", float(spread.item()), log_step)
+                self.tb_writer.add_scalar("ddp/param_spread", float(max_spread.item()), log_step)
 
     def _mean_over_ranks(self, total_loss, progress_total, progress_levels):
         """loss/total, loss/progress and its per-level parts as means over the ranks (floats;
@@ -306,8 +327,10 @@ class PlZonkey(pl.LightningModule):
         checkpoint["optimizer_layout_version"] = 2
         # The schedule step at save time, so a weights-only resume can continue the LR curve.
         checkpoint["schedule_step"] = self._schedule_step()
+        checkpoint["text_encoding"] = str(getattr(Config, "TEXT_ENCODING", "latin1")).lower()
+        checkpoint["wiki_lang"] = str(getattr(Config, "WIKI_LANG", "20231101.en"))
 
-    def calibrate_memory(self):
+    def calibrate_memory(self, num_gpus: int | None = None):
         """Run a worst-case forward+backward pass to measure peak GPU memory.
         
         Forces all SegmentSplitters to produce the maximum number of segments,
@@ -372,21 +395,41 @@ class PlZonkey(pl.LightningModule):
             return False
         else:
             peak_gb = torch.cuda.max_memory_allocated() / 1024**3
-            num_gpus = max(1, int(getattr(Config, "NUM_GPUS", 1) or 1))
+            num_gpus = max(1, int(num_gpus if num_gpus is not None else (getattr(Config, "NUM_GPUS", 1) or 1)))
             param_bytes = sum(p.numel() * 4 for p in self.model.parameters() if p.requires_grad)
+            # Estimate lazy optimizer state (1x fp32 momentum for 2D Muon matrices, 2x fp32 moments
+            # for AdamW parameters) when calibrate_memory() runs before the first optimizer step.
+            adam_head_names = (
+                "bos_layer.", "classification_head.", "signal_coherence.",
+                "segment_splitter.bos_classifier.proj.", "stitcher.score_linear.", "stitcher.proj.",
+            )
+            opt_bytes = 0
+            for name, p in self.model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                is_muon = (
+                    bool(getattr(Config, "USE_MUON", False))
+                    and p.ndim == 2 and min(p.shape) > 1
+                    and "token_embedding_layer." not in name
+                    and not any(f in name for f in adam_head_names)
+                )
+                opt_bytes += p.numel() * 4 * (1 if is_muon else 2)
+                if is_muon and bool(getattr(Config, "MUON_NEURON_NORM", False)):
+                    opt_bytes += p.shape[0] * 4
             # Rank 0 in multi-GPU also holds (num_gpus - 1) ~0.52 GB NCCL peer contexts, EMA (~1x fp32
-            # params if not yet initialized), and optimizer moments (~1.5x fp32 params if fresh).
-            nccl_gb = (num_gpus - 1) * 0.52 if num_gpus > 1 else 0.0
+            # params if not yet initialized), optimizer state (~opt_gb), and one 64 MiB collective bucket.
+            nccl_gb = (num_gpus - 1) * 0.52 + 0.064 if num_gpus > 1 else 0.0
             ema_gb = (param_bytes / 1024**3) if (getattr(Config, "USE_EMA", False) and self._ema is None) else 0.0
-            est_rank0_gb = peak_gb + nccl_gb + ema_gb
+            opt_gb = opt_bytes / 1024**3
+            est_rank0_gb = peak_gb + opt_gb + nccl_gb + ema_gb
+            self._last_calibrate_est_rank0_gb = round(est_rank0_gb, 2)
             pct = 100 * est_rank0_gb / total_gb
             print(f"\n  Peak memory (1-GPU fwd+bwd): {peak_gb:.2f} GB / {total_gb:.2f} GB")
-            if num_gpus > 1 or ema_gb > 0:
-                print(f"  Est. Rank-0 peak ({num_gpus} GPU):  {est_rank0_gb:.2f} GB / {total_gb:.2f} GB ({pct:.1f}%) "
-                      f"[+{nccl_gb:.2f} GB NCCL peers, +{ema_gb:.2f} GB EMA]")
+            print(f"  Est. steady-state Rank-0 ({num_gpus} GPU): {est_rank0_gb:.2f} GB / {total_gb:.2f} GB ({pct:.1f}%) "
+                  f"[+{opt_gb:.2f} GB opt, +{ema_gb:.2f} GB EMA, +{nccl_gb:.2f} GB NCCL]")
             print(f"  Headroom:                    {total_gb - est_rank0_gb:.2f} GB")
-            if pct > 96:
-                print(f"  WARNING: >96% estimated Rank-0 usage. Likely to OOM on worst-case batches.")
+            if pct > 95:
+                print(f"  WARNING: >95% estimated Rank-0 usage. Likely to OOM on worst-case batches.")
                 return False
             elif pct > 88:
                 print(f"  CAUTION: >88% usage. Monitor Rank-0 headroom closely.")
@@ -519,7 +562,8 @@ class PlZonkey(pl.LightningModule):
         if _print_step <= 0:
             _print_step = int(batch_idx)
 
-        if (self.global_step % int(getattr(Config, "EMPTY_CACHE_EVERY_N_STEPS", 4)) == 0):
+        _empty_every = int(getattr(Config, "EMPTY_CACHE_EVERY_N_STEPS", 4) or 0)
+        if _empty_every > 0 and (self.global_step % _empty_every == 0):
             torch.cuda.empty_cache()  # Free fragmented memory
 
         should_log = (self.global_step % 5 == 0)

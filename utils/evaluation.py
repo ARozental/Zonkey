@@ -148,7 +148,7 @@ def evaluate(pl, n=128, seed=1234, held_out_docs=48):
     lang = str(getattr(Config, "WIKI_LANG", "20231101.en"))
     vocab = load_vocab(lang=lang)
     m = pl.model
-    res = {"wiki_lang": lang, "text_encoding": str(getattr(Config, "TEXT_ENCODING", "utf8"))}
+    res = {"wiki_lang": lang, "text_encoding": str(getattr(Config, "TEXT_ENCODING", "latin1"))}
     dev = "cuda"
     with torch.no_grad(), pl._ema_swapped():
         m.eval()
@@ -188,30 +188,47 @@ def evaluate(pl, n=128, seed=1234, held_out_docs=48):
         sims = {lv: [] for lv in range(1, top + 1)}
         exact = {lv: [] for lv in range(1, top + 1)}
         examples = []
-        for b in range(0, len(idx), Config.BATCH_SIZE):
-            chunk, origs = [], []
-            for i in idx[b : b + Config.BATCH_SIZE]:
+        step_b = min(4, max(1, int(Config.BATCH_SIZE)))
+        pos = 0
+        while pos < len(idx):
+            take = idx[pos : pos + step_b]
+            chunk, raw_toks, origs = [], [], []
+            for i in take:
                 t = text_to_ids(held[i]["text"])[:L]
+                raw_toks.append(t)
                 origs.append(ids_to_text(t))
                 chunk.append(t + [1] + [0] * (L - 1 - len(t)) if len(t) < L else t)
             toks = torch.tensor(chunk, device=dev)
             ph = torch.tensor([prefix_hash(c) for c in chunk], device=dev)
-            torch.manual_seed(b)
+            torch.manual_seed(pos)
             leveled, _ = m.forward({"full_texts": toks, "prefix_hash": ph})
             for layer in m.layers:
                 layer._pending_clean_for_queue = None
                 layer._pending_ids_for_queue = None
-            for d in range(len(chunk)):
+            n_done = min([len(chunk)] + [int(leveled[lv].shape[0]) for lv in range(1, top + 1)])
+            if n_done == 0:
+                if step_b > 1:
+                    step_b = 1
+                    continue
+                pos += 1
+                continue
+            for d in range(n_done):
                 for lv in range(1, top + 1):
                     codes = leveled[lv][d]
                     if not bool(codes[0].abs().sum() > 0):
                         continue
                     o = decode_down(m, lv, codes[0:1])
-                    g = origs[d]
-                    sims[lv].append(difflib.SequenceMatcher(None, o, g[: max(1, len(o))]).ratio())
-                    exact[lv].append(float(o.strip() == g[: len(o)].strip() and len(o.strip()) > 0))
+                    spans = getattr(m.layers[lv], "_last_packed_spans", None)
+                    if spans is not None and d < spans.shape[0]:
+                        sa, sb = int(spans[d, 0, 0].item()), int(spans[d, 0, 1].item())
+                        g_owned = ids_to_text(raw_toks[d][sa:sb]) if sb > sa else origs[d][: max(1, len(o))]
+                    else:
+                        g_owned = origs[d][: max(1, len(o))]
+                    sims[lv].append(difflib.SequenceMatcher(None, o, g_owned).ratio())
+                    exact[lv].append(float(o.strip() == g_owned.strip() and len(g_owned.strip()) > 0))
                     if lv == top and len(examples) < 4:
-                        examples.append([g[: len(o) + 10], o])
+                        examples.append([g_owned, o])
+            pos += n_done
         for lv in range(1, top + 1):
             res[f"recon_L{lv}_similarity"] = sum(sims[lv]) / max(1, len(sims[lv]))
             res[f"recon_L{lv}_exact"] = sum(exact[lv]) / max(1, len(exact[lv]))

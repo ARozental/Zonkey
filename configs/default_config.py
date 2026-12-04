@@ -26,12 +26,12 @@ class Config:
 
     # ---- Data ----
     WIKI_LANG = "20231101.en"      # wikimedia/wikipedia config (e.g. "20231101.en", "20231101.ja")
-    # "utf8": raw UTF-8 bytes in [2, 244] (lossless for English, Japanese, and any script; 0=PAD, 1=END,
-    # ASCII 32..126 keeps the exact same IDs). "latin1": legacy character mapping with accent stripping.
-    TEXT_ENCODING = "utf8"
+    # "latin1" (default for backward compatibility with existing checkpoints/configs): legacy character
+    # mapping with accent stripping. "utf8": raw UTF-8 bytes in [2, 244] (lossless for English, Japanese,
+    # and any script; 0=PAD, 1=END, ASCII 32..126 keeps the exact same IDs).
+    TEXT_ENCODING = "latin1"
     # True: slice every article into contiguous non-overlapping MAX_DOC_LENGTHS[0]-byte blocks instead of
-    # keeping only the first block per article; blocks shorter than CHUNK_MIN_BYTES (stubs / tiny tails)
-    # are skipped so short stubs are not oversampled and long articles are read in full.
+    # keeping only the first block per article; False keeps clean article starts only.
     CHUNK_LONG_DOCS = False
     CHUNK_MIN_BYTES = 128
     
@@ -121,9 +121,9 @@ class Config:
     # ddp/param_spread, the largest absolute difference) and rank 0's are copied to all, so that
     # rounding differences between GPUs cannot accumulate. 0: never.
     DDP_RESYNC_EVERY_N_STEPS = 500
-    # Collective timeout (seconds) for multi-GPU runs so a single-rank failure aborts within
-    # minutes instead of waiting PyTorch's 30-minute default.
-    DDP_TIMEOUT_SECONDS = 180
+    # Collective timeout (seconds) for multi-GPU runs. Rank 0 runs sample generation alone at
+    # PRINT_EVERY_N_STEPS while other ranks wait in the next step's all_reduce, so keep >= 1800s.
+    DDP_TIMEOUT_SECONDS = 1800
     # > 0: also keep one rolling checkpoint "latest.ckpt", rewritten this often, next to the
     # numbered ones of SAVE_EVERY_N_STEPS (for machines that can be taken away: spot instances).
     SAVE_LATEST_EVERY_N_STEPS = 0

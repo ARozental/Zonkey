@@ -29,6 +29,7 @@ def main():
     ap.add_argument("--evals", default="250,500,1000,1500,2000,3000,4000,5000,7500,10000,15000,20000,30000,40000")
     ap.add_argument("--temps", default="1.0,0.8")
     ap.add_argument("--lang", default=None, help="wikimedia/wikipedia config, e.g. 20231101.en or 20231101.ja")
+    ap.add_argument("--encoding", default=None, help="text encoding: latin1 (default) or utf8")
     ap.add_argument("--doc_len", type=int, default=1024)
     ap.add_argument("--chunk_long_docs", action="store_true")
     ap.add_argument("--out", default="ar_baseline.json", help="results json; the weights go to <out>.pt")
@@ -40,6 +41,8 @@ def main():
     from configs.default_config import Config
     if args.lang:
         Config.WIKI_LANG = args.lang
+    if args.encoding:
+        Config.TEXT_ENCODING = args.encoding
     Config.CHUNK_LONG_DOCS = bool(args.chunk_long_docs)
     Config.MAX_DOC_LENGTHS = [int(args.doc_len), 128, 20]
     from data.wiki_chars import create_dataloader, ids_to_text, load_wikipedia_split, text_to_ids, utf8_valid_byte_rate

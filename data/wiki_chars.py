@@ -18,10 +18,11 @@ os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
 
 
 # 0 = PAD, 1 = END (appended after the text).
-# In "utf8" mode (default), every text byte in valid UTF-8 lies in [2, 244] (Unicode ends at U+10FFFF,
-# lead byte 0xF4 = 244; control bytes 0 and 1 are stripped), so TOKENIZER_VOCAB_SIZE_CHARS = 256 holds
-# lossless raw UTF-8 for any language while ASCII 32..126 keeps the exact same integer IDs as Latin-1.
-# In legacy "latin1" mode, 2 = UNK ("foreign character").
+# In "latin1" mode (default for backward compatibility with existing checkpoints/configs), 2 = UNK.
+# In "utf8" mode (selected via Config.TEXT_ENCODING = "utf8"), every text byte in valid UTF-8 lies in
+# [2, 244] (Unicode ends at U+10FFFF, lead byte 0xF4 = 244; control bytes 0 and 1 are stripped), so
+# TOKENIZER_VOCAB_SIZE_CHARS = 256 holds lossless raw UTF-8 for any language while ASCII 32..126 keeps
+# the exact same integer IDs as Latin-1.
 UNK_ID = 2
 _FIXES = {"‘": "'", "’": "'", "‚": "'", "“": '"', "”": '"', "„": '"',
           "–": "-", "—": "-", "―": "-", "−": "-", "‐": "-", "‑": "-", "…": "...",
@@ -56,8 +57,8 @@ def _text_to_ids_latin1(text: str) -> list[int]:
 
 def text_to_ids(text: str, encoding: str | None = None) -> list[int]:
     """Text -> token IDs in [2, 255] (never emits 0=PAD or 1=END).
-    Defaults to Config.TEXT_ENCODING ('utf8' raw bytes, or 'latin1' legacy)."""
-    mode = (encoding or getattr(Config, "TEXT_ENCODING", "utf8")).lower()
+    Defaults to Config.TEXT_ENCODING ('latin1' default, or 'utf8' raw bytes)."""
+    mode = (encoding or getattr(Config, "TEXT_ENCODING", "latin1")).lower()
     if mode == "latin1":
         return _text_to_ids_latin1(text)
     return list(encode_utf8_bytes(text))
@@ -68,7 +69,7 @@ def ids_to_text(token_ids, encoding: str | None = None) -> str:
     In 'utf8' mode, decodes raw UTF-8 bytes (replacing any malformed byte with U+FFFD).
     In 'latin1' mode, maps id i -> chr(i) with 2 -> U+FFFD."""
     values = token_ids.detach().reshape(-1).tolist() if torch.is_tensor(token_ids) else list(token_ids)
-    mode = (encoding or getattr(Config, "TEXT_ENCODING", "utf8")).lower()
+    mode = (encoding or getattr(Config, "TEXT_ENCODING", "latin1")).lower()
     if mode == "latin1":
         return "".join(chr(0xFFFD) if int(x) == 2 else chr(int(x) % 256) for x in values if int(x) not in (0, 1))
     return bytes(int(x) % 256 for x in values if int(x) >= 2).decode("utf-8", errors="replace")
@@ -157,7 +158,7 @@ class WikipediaCharsDataset(Dataset):
         # process. Reading Config in __getitem__ cut every document at the default 1,024
         # characters whatever the run configured (found 2026-11-27).
         self.max_doc_length = int(max_doc_length or Config.MAX_DOC_LENGTHS[0])
-        self.encoding = str(encoding or getattr(Config, "TEXT_ENCODING", "utf8")).lower()
+        self.encoding = str(encoding or getattr(Config, "TEXT_ENCODING", "latin1")).lower()
         self.chunk_long_docs = bool(
             getattr(Config, "CHUNK_LONG_DOCS", False) if chunk_long_docs is None else chunk_long_docs
         )

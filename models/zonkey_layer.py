@@ -2694,6 +2694,7 @@ class ZonkeyLayer(nn.Module):
                 id_out[doc_idx, :s_int] = window_ids[i:end]
 
             i += s_original
+        self._last_packed_spans = span_out.detach()
         return compressed_out, is_real_out, span_out, id_out
 
     def _level_setting(self, name: str, default):

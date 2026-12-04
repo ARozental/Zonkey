@@ -68,8 +68,9 @@ def _one(spec):
     if cuda:
         out["gpu"] = torch.cuda.get_device_name(0)
         out["gpu_gb"] = round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 1)
-        out["fits"] = bool(module.calibrate_memory())
+        out["fits"] = bool(module.calibrate_memory(num_gpus=int(spec.get("gpus", 1))))
         out["peak_allocated_gb"] = round(torch.cuda.max_memory_allocated() / 1024**3, 2)
+        out["est_rank0_gb"] = getattr(module, "_last_calibrate_est_rank0_gb", None)
         out["peak_reserved_gb"] = round(torch.cuda.max_memory_reserved() / 1024**3, 2)
         if not out["fits"]:
             print("RESULT " + json.dumps(out)); return
@@ -145,7 +146,7 @@ def main():
     for ck in args.checkpointing:
         for b in args.batch:
             spec = dict(param_file=args.param_file, batch=b, checkpointing=(ck == "on"), checkpoint=args.checkpoint,
-                        steps=args.steps, warmup=args.warmup, set=extra)
+                        steps=args.steps, warmup=args.warmup, gpus=args.gpus, set=extra)
             p = subprocess.run([sys.executable, os.path.abspath(__file__), "--param_file", args.param_file, "--batch", str(b),
                                 "--one", json.dumps(spec)], capture_output=True, text=True)
             line = [l for l in p.stdout.splitlines() if l.startswith("RESULT ")]

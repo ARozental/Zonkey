@@ -44,6 +44,9 @@ def run_training(args):
         if not ckpt_path.exists():
             raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
         checkpoint = torch.load(str(ckpt_path), map_location="cpu")
+        ckpt_enc = checkpoint.get("text_encoding", "latin1")
+        if str(getattr(Config, "TEXT_ENCODING", "latin1")).lower() != str(ckpt_enc).lower():
+            print(f"WARNING: Config.TEXT_ENCODING is {Config.TEXT_ENCODING!r} while checkpoint recorded {ckpt_enc!r}")
         optimizer_states = checkpoint.get("optimizer_states", [])
         checkpoint_had_muon = any(
             group.get("use_muon", False)

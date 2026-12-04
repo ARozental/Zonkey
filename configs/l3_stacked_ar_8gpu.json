@@ -2,11 +2,10 @@
     "AGENT_LEVELS": 3,
     "WIKI_LANG": "20231101.en",
     "TEXT_ENCODING": "utf8",
-    "CHUNK_LONG_DOCS": true,
-    "CHUNK_MIN_BYTES": 128,
+    "CHUNK_LONG_DOCS": false,
     "NUM_GPUS": 8,
     "DDP_RESYNC_EVERY_N_STEPS": 500,
-    "DDP_TIMEOUT_SECONDS": 180,
+    "DDP_TIMEOUT_SECONDS": 1800,
     "MAX_DOC_LENGTHS": [
         2048,
         336,
@@ -18,7 +17,7 @@
         16,
         16
     ],
-    "BATCH_SIZE": 20,
+    "BATCH_SIZE": 15,
     "NUM_UPWARD_LAYERS": [
         8,
         8,
@@ -50,9 +49,9 @@
         1024
     ],
     "MAX_SEQUENCES_PER_BATCH": [
-        4480,
-        1500,
-        480
+        3900,
+        1200,
+        390
     ],
     "NUM_HEADS": [
         4,
@@ -64,13 +63,13 @@
         4,
         3.5
     ],
-    "LEARNING_RATE": 0.00012,
-    "MUON_LR": 0.0016,
+    "LEARNING_RATE": 0.0001,
+    "MUON_LR": 0.0015,
     "MUON_WEIGHT_DECAY": 0.01,
     "LR_SCHEDULE": "exponential",
-    "WARMUP_STEPS": 1500,
-    "RESUME_WARMUP_STEPS": 200,
-    "LR_DECAY_STEPS": 250000,
+    "WARMUP_STEPS": 2000,
+    "RESUME_WARMUP_STEPS": 500,
+    "LR_DECAY_STEPS": 300000,
     "MIN_LR_RATIO": 0.1,
     "USE_MUON": true,
     "POS": "rope",
@@ -102,14 +101,14 @@
         32
     ],
     "MLM_WEIGHT": [
-        0.23,
-        0.26,
-        0.35
+        0.25,
+        0.35,
+        0.47
     ],
     "DIRTY_MLM_WEIGHT": [
-        0.23,
-        0.27,
-        0.33
+        0.25,
+        0.36,
+        0.45
     ],
     "DIRTY_RECONSTRUCTION_WEIGHT": [
         2.0,
@@ -193,8 +192,7 @@
         1.0
     ],
     "DIAGNOSTICS_EVERY_N_STEPS": 250,
-    "EMPTY_CACHE_EVERY_N_STEPS": 0,
-    "EMA_UPDATE_EVERY": 5,
+    "EMPTY_CACHE_EVERY_N_STEPS": 50,
     "USE_GRADIENT_CHECKPOINTING": true,
     "GRADIENT_CHECKPOINT_SCOPE": "stack_layers",
     "GRAD_ACCUMULATION_STEPS": 1,
@@ -212,7 +210,7 @@
     "DIRTY_SELF_COND_PROB": 0.5,
     "DIRTY_FLOW_LOSS": true,
     "FAST_OPTIMIZER": true,
-    "STACK_BF16": true,
+    "STACK_BF16": false,
     "SAMPLER": [
         "ode",
         "renoise",
@@ -259,13 +257,13 @@
     "RATE_PRICE_RAMP_STEPS": 2000,
     "AR_WEIGHT": [
         0.0,
-        0.2,
-        0.2
+        0.15,
+        0.15
     ],
     "AR_RECONSTRUCTION_WEIGHT": [
         0.0,
-        0.05,
-        0.05
+        0.0375,
+        0.0375
     ],
     "AR_RANDOM_NEGATIVES": 256,
     "AR_GUESS_NEGATIVES": 3,
