@@ -23,6 +23,17 @@ class Config:
     
     MAX_DOC_LENGTHS = [1024,128,32]
     MAX_SEQUENCES_PER_BATCH = [512,64,4] #this is just to avoid oom issues [word-like, sentence-like, paragraph-like] max in batch
+
+    # ---- Data ----
+    WIKI_LANG = "20231101.en"      # wikimedia/wikipedia config (e.g. "20231101.en", "20231101.ja")
+    # "utf8": raw UTF-8 bytes in [2, 244] (lossless for English, Japanese, and any script; 0=PAD, 1=END,
+    # ASCII 32..126 keeps the exact same IDs). "latin1": legacy character mapping with accent stripping.
+    TEXT_ENCODING = "utf8"
+    # True: slice every article into contiguous non-overlapping MAX_DOC_LENGTHS[0]-byte blocks instead of
+    # keeping only the first block per article; blocks shorter than CHUNK_MIN_BYTES (stubs / tiny tails)
+    # are skipped so short stubs are not oversampled and long articles are read in full.
+    CHUNK_LONG_DOCS = False
+    CHUNK_MIN_BYTES = 128
     
     
     #learning

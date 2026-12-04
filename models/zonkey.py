@@ -940,11 +940,11 @@ class Zonkey(nn.Module):
         return 
 
     @staticmethod
-    def token_ids_to_text(token_ids):
-        """Character decode: token id i is chr(i) (see data.wiki_chars.text_to_ids). Not UTF-8.
-        0 (PAD) and 1 (END) are dropped; 2 (UNK, any foreign character) prints as U+FFFD."""
-        values = token_ids.detach().reshape(-1).tolist() if torch.is_tensor(token_ids) else list(token_ids)
-        return "".join(chr(0xFFFD) if int(x) == 2 else chr(int(x) % 256) for x in values if int(x) not in (0, 1))
+    def token_ids_to_text(token_ids, encoding=None):
+        """Decode byte/character token IDs back to text (raw UTF-8 by default, or legacy Latin-1
+        when Config.TEXT_ENCODING == 'latin1'). 0 (PAD) and 1 (END) are dropped."""
+        from data.wiki_chars import ids_to_text
+        return ids_to_text(token_ids, encoding=encoding)
         
     def generate_sequence_from_level_N(
         self, N, num_diffusion_steps=0, fixed_compressed_vectors=None,

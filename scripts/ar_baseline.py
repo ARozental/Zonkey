@@ -28,6 +28,9 @@ def main():
     ap.add_argument("--warmup", type=int, default=2000)
     ap.add_argument("--evals", default="250,500,1000,1500,2000,3000,4000,5000,7500,10000,15000,20000,30000,40000")
     ap.add_argument("--temps", default="1.0,0.8")
+    ap.add_argument("--lang", default=None, help="wikimedia/wikipedia config, e.g. 20231101.en or 20231101.ja")
+    ap.add_argument("--doc_len", type=int, default=1024)
+    ap.add_argument("--chunk_long_docs", action="store_true")
     ap.add_argument("--out", default="ar_baseline.json", help="results json; the weights go to <out>.pt")
     args = ap.parse_args()
     temps = [float(t) for t in args.temps.split(",")]
@@ -35,13 +38,16 @@ def main():
     import torch.nn as nn
     import torch.nn.functional as F
     from configs.default_config import Config
-    Config.MAX_DOC_LENGTHS = [1024, 128, 20]
-    from data.wiki_chars import create_dataloader, text_to_ids
+    if args.lang:
+        Config.WIKI_LANG = args.lang
+    Config.CHUNK_LONG_DOCS = bool(args.chunk_long_docs)
+    Config.MAX_DOC_LENGTHS = [int(args.doc_len), 128, 20]
+    from data.wiki_chars import create_dataloader, ids_to_text, load_wikipedia_split, text_to_ids, utf8_valid_byte_rate
     from muon import SingleDeviceMuonWithAuxAdam
     from utils.evaluation import load_vocab, word_stats
     torch.manual_seed(0)
     dev = "cuda"
-    T = 1024
+    T = int(args.doc_len)
 
     def rope_tables(hd):
         inv = 1.0 / (10000 ** (torch.arange(0, hd, 2, device=dev).float() / hd))
@@ -96,17 +102,18 @@ def main():
         g["base_lr"] = g["lr"]
     fwd = torch.compile(model)
 
-    vocab = load_vocab()
-    from datasets import load_dataset
-    held = load_dataset("wikimedia/wikipedia", "20231101.en", split="train[95%:]")
+    vocab = load_vocab(lang=Config.WIKI_LANG)
+    held = load_wikipedia_split("train[95%:]", wiki_lang=Config.WIKI_LANG)
     hb = []
-    for i in range(0, 96 * 50, 50):
-        t = text_to_ids(held[i]["text"])[:1023]
-        hb.append([1] + t + [1] + [0] * (1023 - len(t)))
+    held_unicode_chars = 0
+    for i in range(0, min(len(held), 96 * 50), 50):
+        t = text_to_ids(held[i]["text"])[: T - 1]
+        held_unicode_chars += len(ids_to_text(t)) + 1
+        hb.append([1] + t + [1] + [0] * ((T - 1) - len(t)))
     held_ids = torch.tensor(hb, device=dev)[:, :T + 1]
-    real_starts = [held[i]["text"][:200] for i in range(0, 64 * 37, 37)]
-    real_all, real_long, _ = word_stats(real_starts, vocab)
-    print(f"real doc starts: word rate {real_all:.3f} / >=4 letters {real_long:.3f}", flush=True)
+    real_starts = [held[i]["text"][:200] for i in range(0, min(len(held), 64 * 37), 37)]
+    real_all, real_long, _ = word_stats(real_starts, vocab, lang=Config.WIKI_LANG)
+    print(f"real doc starts ({Config.WIKI_LANG}): word/ngram rate {real_all:.3f} / long {real_long:.3f}", flush=True)
 
     @torch.no_grad()
     def evaluate():
@@ -132,11 +139,15 @@ def main():
                     nxt[done] = 0
                     done |= nxt[:, 0] == 1
                     seq = torch.cat([seq, nxt], 1)
-                texts = ["".join(chr(c) for c in row[1:].tolist() if c > 2) for row in seq]
-                per_temp[temp] = (word_stats(texts, vocab), texts[:3])
+                raw_rows = [row[1:].tolist() for row in seq]
+                texts = [ids_to_text(r) for r in raw_rows]
+                valid_u8 = sum(utf8_valid_byte_rate(r) for r in raw_rows) / max(1, len(raw_rows))
+                per_temp[temp] = (word_stats(texts, vocab, lang=Config.WIKI_LANG), texts[:3], valid_u8)
         model.train()
-        (a, l, n), ex = per_temp[temps[0]]
-        return nll / cnt / math.log(2), a, l, n, ex, {t: v[0][:2] for t, v in per_temp.items()}
+        (a, l, n), ex, valid_u8 = per_temp[temps[0]]
+        bpb = nll / cnt / math.log(2)
+        bpc_uni = nll / max(1, held_unicode_chars) / math.log(2)
+        return bpb, bpc_uni, valid_u8, a, l, n, ex, {t: v[0][:2] for t, v in per_temp.items()}
 
     evals = set(int(x) for x in args.evals.split(","))
     dl = create_dataloader(batch_size=args.batch, num_workers=4)
@@ -160,8 +171,9 @@ def main():
             opt.zero_grad(set_to_none=True)
             step += 1
             if step in evals or step == args.steps:
-                bpc, a, l, n, ex, by_temp = evaluate()
-                curve.append(dict(step=step, chars=chars, bpc=bpc, word_rate=a, word_rate_long=l, words=n,
+                bpc, bpc_uni, valid_u8, a, l, n, ex, by_temp = evaluate()
+                curve.append(dict(step=step, chars=chars, bpc=bpc, bpc_unicode=bpc_uni, utf8_valid=valid_u8,
+                                  word_rate=a, word_rate_long=l, words=n,
                                   by_temp={str(t): v for t, v in by_temp.items()},
                                   train_loss=float(loss), sec=time.time() - t0))
                 torch.save(model.state_dict(), args.out + ".pt")

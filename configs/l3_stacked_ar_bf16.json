@@ -1,5 +1,9 @@
 {
     "AGENT_LEVELS": 3,
+    "WIKI_LANG": "20231101.en",
+    "TEXT_ENCODING": "utf8",
+    "CHUNK_LONG_DOCS": true,
+    "CHUNK_MIN_BYTES": 128,
     "MAX_DOC_LENGTHS": [
         2048,
         304,

@@ -16,7 +16,10 @@ python3 -m venv "$VENV"
 import torch
 print("torch", torch.__version__, "| GPUs:", torch.cuda.device_count(), [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])
 from datasets import load_dataset
-ds = load_dataset("wikimedia/wikipedia", "20231101.en", split="train[:95%]")
-print("training articles:", len(ds))     # 6,087,423
+import os
+lang = os.environ.get("WIKI_LANG", "20231101.en")
+ds = load_dataset("wikimedia/wikipedia", lang, split="train[:95%]")
+held = load_dataset("wikimedia/wikipedia", lang, split="train[95%:]")
+print(f"cached {lang}: training articles={len(ds):,}, held-out={len(held):,}")
 PY
 echo "done. Next: PYTHON=$VENV/bin/python scripts/calibrate_gpu.py ... then scripts/cloud/run_forever.sh"
