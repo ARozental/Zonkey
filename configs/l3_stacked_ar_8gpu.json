@@ -4,27 +4,30 @@
     "TEXT_ENCODING": "utf8",
     "CHUNK_LONG_DOCS": true,
     "CHUNK_MIN_BYTES": 128,
+    "NUM_GPUS": 8,
+    "DDP_RESYNC_EVERY_N_STEPS": 500,
+    "DDP_TIMEOUT_SECONDS": 180,
     "MAX_DOC_LENGTHS": [
         2048,
-        304,
-        128,
-        48
+        368,
+        144,
+        56
     ],
     "MAX_SEQ_LENGTHS": [
         27,
         16,
         16
     ],
-    "BATCH_SIZE": 24,
+    "BATCH_SIZE": 20,
     "NUM_UPWARD_LAYERS": [
+        6,
         8,
-        7,
-        4
+        6
     ],
     "NUM_DECOMPRESSOR_LAYERS": [
         1,
-        1,
-        1
+        2,
+        2
     ],
     "NUM_SPLITTER_LAYERS": [
         1,
@@ -32,9 +35,9 @@
         1
     ],
     "NUM_DENOISER_LAYERS": [
+        6,
         8,
-        7,
-        4
+        6
     ],
     "COMPRESSION_VECTORS": [
         4,
@@ -47,9 +50,9 @@
         1024
     ],
     "MAX_SEQUENCES_PER_BATCH": [
-        5152,
-        1680,
-        504
+        4480,
+        1600,
+        520
     ],
     "NUM_HEADS": [
         4,
@@ -59,15 +62,15 @@
     "FF_DIM_RATIO": [
         4,
         4,
-        3
+        3.5
     ],
-    "LEARNING_RATE": 0.00022,
-    "MUON_LR": 0.0032,
+    "LEARNING_RATE": 0.00018,
+    "MUON_LR": 0.0027,
     "MUON_WEIGHT_DECAY": 0.01,
     "LR_SCHEDULE": "exponential",
-    "WARMUP_STEPS": 400,
-    "RESUME_WARMUP_STEPS": 100,
-    "LR_DECAY_STEPS": 120000,
+    "WARMUP_STEPS": 1500,
+    "RESUME_WARMUP_STEPS": 200,
+    "LR_DECAY_STEPS": 250000,
     "MIN_LR_RATIO": 0.1,
     "USE_MUON": true,
     "POS": "rope",
@@ -78,14 +81,14 @@
         0.02
     ],
     "SAVE_EVERY_N_STEPS": 5000,
-    "SAVE_LATEST_EVERY_N_STEPS": 500,
+    "SAVE_LATEST_EVERY_N_STEPS": 1000,
     "PRINT_EVERY_N_STEPS": 2500,
-    "EMA_DECAY": 0.9995,
-    "MAX_EPOCHS": 4,
+    "MAX_EPOCHS": 6,
+    "MAX_STEPS": 350000,
     "COMPRESSION_PENALTY": [
-        0.5,
-        2.1,
-        2.1
+        0.45,
+        1.4,
+        1.4
     ],
     "GRAD_CLIP_VAL": 1.0,
     "DRIFTING_QUEUE_SIZE": [
@@ -190,7 +193,8 @@
         1.0
     ],
     "DIAGNOSTICS_EVERY_N_STEPS": 250,
-    "EMPTY_CACHE_EVERY_N_STEPS": 50,
+    "EMPTY_CACHE_EVERY_N_STEPS": 0,
+    "EMA_UPDATE_EVERY": 10,
     "USE_GRADIENT_CHECKPOINTING": true,
     "GRADIENT_CHECKPOINT_SCOPE": "stack_layers",
     "GRAD_ACCUMULATION_STEPS": 1,
@@ -208,7 +212,7 @@
     "DIRTY_SELF_COND_PROB": 0.5,
     "DIRTY_FLOW_LOSS": true,
     "FAST_OPTIMIZER": true,
-    "STACK_BF16": false,
+    "STACK_BF16": true,
     "SAMPLER": [
         "ode",
         "renoise",
@@ -218,6 +222,11 @@
         30,
         400,
         400
+    ],
+    "SAMPLE_RENOISE_SCALE": [
+        1.0,
+        0.8,
+        0.8
     ],
     "SPLITTER_WINDOW_SIZE": [
         16,
@@ -253,25 +262,21 @@
     "FF_ACTIVATION": "swiglu",
     "MUON_NEURON_NORM": true,
     "MUON_NEURON_BETA2": 0.95,
-    "MAX_STEPS": 3000000,
     "RATE_TERM": "price",
-    "RATE_PRICE_RAMP_STEPS": 800,
-    "AR_RAMP_START": 1000,
-    "AR_RAMP_STEPS": 1500,
+    "RATE_PRICE_RAMP_STEPS": 1500,
     "AR_WEIGHT": [
         0.0,
-        0.1,
-        0.1
+        0.25,
+        0.25
     ],
     "AR_RECONSTRUCTION_WEIGHT": [
         0.0,
-        0.025,
-        0.025
+        0.075,
+        0.075
     ],
-    "AR_RANDOM_NEGATIVES": 64,
+    "AR_RANDOM_NEGATIVES": 256,
     "AR_GUESS_NEGATIVES": 3,
-    "AR_GUESS_WEIGHT": 0.0,
-    "NUM_GPUS": 8,
-    "DDP_RESYNC_EVERY_N_STEPS": 250,
-    "DDP_TIMEOUT_SECONDS": 180
+    "AR_GUESS_WEIGHT": 0.5,
+    "AR_RAMP_START": 2000,
+    "AR_RAMP_STEPS": 3000
 }

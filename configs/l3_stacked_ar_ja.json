@@ -6,25 +6,25 @@
     "CHUNK_MIN_BYTES": 128,
     "MAX_DOC_LENGTHS": [
         2048,
-        304,
-        128,
-        48
+        368,
+        144,
+        56
     ],
     "MAX_SEQ_LENGTHS": [
         32,
         16,
         16
     ],
-    "BATCH_SIZE": 28,
+    "BATCH_SIZE": 22,
     "NUM_UPWARD_LAYERS": [
+        6,
         8,
-        7,
-        4
+        6
     ],
     "NUM_DECOMPRESSOR_LAYERS": [
         1,
-        1,
-        1
+        2,
+        2
     ],
     "NUM_SPLITTER_LAYERS": [
         1,
@@ -32,9 +32,9 @@
         1
     ],
     "NUM_DENOISER_LAYERS": [
+        6,
         8,
-        7,
-        4
+        6
     ],
     "COMPRESSION_VECTORS": [
         4,
@@ -47,9 +47,9 @@
         1024
     ],
     "MAX_SEQUENCES_PER_BATCH": [
-        6440,
-        2100,
-        630
+        4928,
+        1760,
+        572
     ],
     "NUM_HEADS": [
         4,
@@ -59,7 +59,7 @@
     "FF_DIM_RATIO": [
         4,
         4,
-        3
+        3.5
     ],
     "LEARNING_RATE": 0.0001,
     "MUON_LR": 0.0015,
@@ -78,12 +78,14 @@
         0.02
     ],
     "SAVE_EVERY_N_STEPS": 5000,
-    "PRINT_EVERY_N_STEPS": 1000,
+    "SAVE_LATEST_EVERY_N_STEPS": 1000,
+    "PRINT_EVERY_N_STEPS": 2000,
     "MAX_EPOCHS": 8,
+    "MAX_STEPS": 1000000,
     "COMPRESSION_PENALTY": [
         0.35,
-        2.1,
-        2.1
+        1.4,
+        1.4
     ],
     "GRAD_CLIP_VAL": 1.0,
     "DRIFTING_QUEUE_SIZE": [
@@ -188,7 +190,8 @@
         1.0
     ],
     "DIAGNOSTICS_EVERY_N_STEPS": 250,
-    "EMPTY_CACHE_EVERY_N_STEPS": 50,
+    "EMPTY_CACHE_EVERY_N_STEPS": 0,
+    "EMA_UPDATE_EVERY": 10,
     "USE_GRADIENT_CHECKPOINTING": true,
     "GRADIENT_CHECKPOINT_SCOPE": "stack_layers",
     "GRAD_ACCUMULATION_STEPS": 1,
@@ -216,6 +219,11 @@
         30,
         400,
         400
+    ],
+    "SAMPLE_RENOISE_SCALE": [
+        1.0,
+        0.8,
+        0.8
     ],
     "SPLITTER_WINDOW_SIZE": [
         16,
@@ -251,23 +259,21 @@
     "FF_ACTIVATION": "swiglu",
     "MUON_NEURON_NORM": true,
     "MUON_NEURON_BETA2": 0.95,
-    "MAX_STEPS": 3000000,
     "RATE_TERM": "price",
     "RATE_PRICE_RAMP_STEPS": 2000,
     "AR_WEIGHT": [
         0.0,
-        0.1,
-        0.1
+        0.25,
+        0.25
     ],
     "AR_RECONSTRUCTION_WEIGHT": [
         0.0,
-        0.025,
-        0.025
+        0.075,
+        0.075
     ],
-    "AR_RANDOM_NEGATIVES": 64,
+    "AR_RANDOM_NEGATIVES": 256,
     "AR_GUESS_NEGATIVES": 3,
-    "AR_GUESS_WEIGHT": 0.0,
+    "AR_GUESS_WEIGHT": 0.5,
     "AR_RAMP_START": 3000,
-    "AR_RAMP_STEPS": 4000,
-    "SAVE_LATEST_EVERY_N_STEPS": 1000
+    "AR_RAMP_STEPS": 4000
 }
