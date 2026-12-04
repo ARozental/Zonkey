@@ -485,6 +485,55 @@ def test_bos_logit_band():
         _restore(keep)
 
 
+def test_band_gradient_stays_in_the_classifier():
+    """The band's penalty trains the Splitter's classifier only: no gradient reaches the input (the
+    codes below, or level 0's embeddings), every classifier weight it moves gets the gradient it
+    gets from the attached logits, and its value is the attached logits' value."""
+    from models.zonkey import Zonkey
+    from splitter.segment_splitter import bos_logit_band_penalty
+    keep = _keep()
+    try:
+        _new_config()
+        torch.manual_seed(0)
+        model = Zonkey(); model.train()
+        Config.BOS_LOGIT_BAND = [0.4, 0.6]       # narrow: most positions fall outside
+        Config.BOS_LOGIT_REG_WEIGHT = [0.002, 0.02]
+        for level in (0, 1):
+            splitter = model.layers[level].segment_splitter
+            clf = splitter.bos_classifier
+            x = torch.randn(2, 16, Config.D_MODEL[level], requires_grad=True)
+            real = torch.ones(2, 16)
+            splitter.forward(x, real, deterministic=True)
+            pen = splitter.last_logit_band[0]
+            assert float(pen) > 0, float(pen)
+            params = [p for p in clf.parameters() if p.requires_grad]
+            got = torch.autograd.grad(pen, [x] + params, allow_unused=True)
+            assert got[0] is None or float(got[0].abs().max()) == 0.0, "band gradient reached the input"
+            # Reference: the same penalty on the attached logits, its gradient on the classifier.
+            decided = torch.ones(2, 16, dtype=torch.bool); decided[:, 0] = False
+            if splitter.k > 1:
+                decided &= (torch.arange(16) % splitter.k == 0).unsqueeze(0)
+            ref = bos_logit_band_penalty(clf.logits(x), decided)[0]
+            assert abs(float(ref) - float(pen)) < 1e-6, (float(ref), float(pen))
+            ref_g = torch.autograd.grad(ref, [x] + params, allow_unused=True)
+            assert ref_g[0] is not None and float(ref_g[0].abs().max()) > 0   # the old path did reach it
+            moved = 0
+            for g, r in zip(got[1:], ref_g[1:]):
+                if r is None:
+                    continue
+                assert g is not None and torch.allclose(g, r, atol=1e-7), "classifier gradient changed"
+                moved += int(float(r.abs().max()) > 0)
+            assert moved > 0
+        # Without gradient (evaluation) no second pass is needed and the value is the same.
+        with torch.no_grad():
+            splitter = model.layers[0].segment_splitter
+            x = torch.randn(2, 16, Config.D_MODEL[0])
+            splitter.forward(x, torch.ones(2, 16), deterministic=True)
+            assert float(splitter.last_logit_band[0]) > 0
+    finally:
+        _restore(keep)
+
+
 def test_mlm_negatives_are_never_the_positive_itself():
     """At level 0 a position with the target's character holds the target's very vector: the MLM
     redraws such a negative. Without content ids the draws are exactly the old loop's."""
@@ -718,6 +767,7 @@ if __name__ == "__main__":
     test_max_bos_prob()
     test_padding_label_is_reachable()
     test_bos_logit_band()
+    test_band_gradient_stays_in_the_classifier()
     test_mlm_negatives_are_never_the_positive_itself()
     test_fake_words_take_their_extent_from_the_splitter()
     test_sharpened_sampling()

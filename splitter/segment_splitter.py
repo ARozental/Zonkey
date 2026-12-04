@@ -461,7 +461,14 @@ class SegmentSplitter(nn.Module):
                 decided[:, 0] = False
                 if child_start is not None:
                     decided = decided & child_start
-                self.last_logit_band = bos_logit_band_penalty(logits, decided)
+                # The band conditions the classifier's own weights. Its gradient must not reach the
+                # input (the codes of the level below, or level 0's character embeddings), so it is
+                # taken on the classifier run again on a detached copy of the input: the same
+                # values, one more classifier pass while training.
+                band_logits = logits
+                if torch.is_grad_enabled() and input_sequence.requires_grad:
+                    band_logits = self.bos_classifier.logits(input_sequence.detach())
+                self.last_logit_band = bos_logit_band_penalty(band_logits, decided)
         else:
             bos_probs, child_start = self.bos_probabilities(input_sequence, is_real_position)
 
