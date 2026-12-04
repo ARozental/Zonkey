@@ -45,11 +45,25 @@ def open_new_attention_gates(module: nn.Module, missing_keys, loaded_keys) -> in
 
 
 def _stack_precision():
-    """bf16 autocast inside the transformer stacks when Config.STACK_BF16 (outputs are returned in
-    float32, so every loss, norm and cosine outside the stacks stays float32)."""
-    if getattr(Config, "STACK_BF16", False) and torch.cuda.is_available():
+    """16-bit autocast inside the transformer stacks when Config.STACK_BF16 (or Config.STACK_DTYPE in
+    {"bf16", "fp16"}). Linear and SDPA matmuls run on 16-bit Tensor Cores while operations sensitive
+    to mantissa density near 0 or 1 (RoPE trig, existence bias/softmax, XSA unit-vector projection,
+    sigmoid/SiLU gates, LayerNorm, residual stream, and stack outputs) stay float32."""
+    dtype_name = str(getattr(Config, "STACK_DTYPE", "") or "").lower()
+    if dtype_name == "fp16" and torch.cuda.is_available():
+        return torch.autocast("cuda", dtype=torch.float16)
+    if (dtype_name == "bf16" or getattr(Config, "STACK_BF16", False)) and torch.cuda.is_available():
         return torch.autocast("cuda", dtype=torch.bfloat16)
     return contextlib.nullcontext()
+
+
+def _xsa_project_out(attn_output: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Exclusive Self-Attention (https://arxiv.org/abs/2603.09078) in float32: unit-vector
+    normalization and self-value cancellation stay float32 so attention-sink subtraction (e.g.
+    DECOMPRESSOR_QUERIES_APART) never suffers bf16/fp16 catastrophic cancellation."""
+    ao = attn_output.float()
+    vn = F.normalize(v.float(), dim=-1)
+    return ao - (ao * vn).sum(dim=-1, keepdim=True) * vn
 
 class RotaryPositionalEncoding(nn.Module):
     """Rotary Positional Encoding (RoPE) - Optimized version."""
@@ -88,9 +102,11 @@ class RotaryPositionalEncoding(nn.Module):
         cos = self.cos_cached[offset:offset+seq_len].unsqueeze(0).unsqueeze(0)  # (1, 1, seq_len, dim//2)
         sin = self.sin_cached[offset:offset+seq_len].unsqueeze(0).unsqueeze(0)
         
-        # Reshape x to separate pairs of dimensions (matching original implementation)
-        x = x.reshape(batch_size, n_heads, seq_len, head_dim // 2, 2)
-        x0, x1 = x[..., 0], x[..., 1]
+        # Reshape x to separate pairs of dimensions (matching original implementation); compute
+        # rotation in float32 and cast back to x.dtype so Q, K, V share dtype entering SDPA.
+        orig_dtype = x.dtype
+        xf = x.float().reshape(batch_size, n_heads, seq_len, head_dim // 2, 2)
+        x0, x1 = xf[..., 0], xf[..., 1]
         
         # Apply rotation formula
         out0 = x0 * cos - x1 * sin
@@ -98,7 +114,7 @@ class RotaryPositionalEncoding(nn.Module):
         
         # Combine back
         out = torch.stack([out0, out1], dim=-1)
-        return out.reshape(batch_size, n_heads, seq_len, head_dim)
+        return out.reshape(batch_size, n_heads, seq_len, head_dim).to(orig_dtype)
 
 class SinusoidalPositionalEncoding(nn.Module):
     """Sinusoidal Positional Encoding from 'Attention is All You Need'.
@@ -142,8 +158,8 @@ class SinusoidalPositionalEncoding(nn.Module):
         # Reshape to match input dimensions: (1, 1, seq_len, head_dim)
         pos_enc = pos_enc.unsqueeze(0).unsqueeze(0)
         
-        # Add positional encodings to input
-        return x + pos_enc
+        # Add positional encodings to input (preserve x.dtype under autocast)
+        return (x.float() + pos_enc).to(x.dtype)
 
 if Config.POS == "rope":
     POS = RotaryPositionalEncoding
@@ -203,14 +219,14 @@ class DecoderAttention(nn.Module):
             # Update total sequence length for masking
             total_seq_len = K.shape[2]
 
-            # Compute attention scores; only mask the new query positions against future keys
-            scores = torch.matmul(Q, K.transpose(-2, -1)) * self.scale
+            # Compute attention scores in float32; only mask the new query positions against future keys
+            scores = torch.matmul(Q, K.transpose(-2, -1)).float() * self.scale
             causal = torch.triu(
-                self.ones.expand(seq_len, total_seq_len)  * float('-inf'),
+                self.ones.float().expand(seq_len, total_seq_len) * float('-inf'),
                 diagonal=cache_len + 1
             )
             scores = scores + causal.unsqueeze(0).unsqueeze(0)
-            attn_weights = F.softmax(scores, dim=-1).to(scores.dtype)
+            attn_weights = F.softmax(scores, dim=-1).to(V.dtype)
             attn_output = torch.matmul(attn_weights, V)
         else:
             # Normal forward pass: plain causal attention (dropout was never applied here), the
@@ -220,9 +236,8 @@ class DecoderAttention(nn.Module):
             attn_output = F.scaled_dot_product_attention(Q, K, V, is_causal=True, scale=self.scale)
         
         # === XSA: main trick from https://arxiv.org/abs/2603.09078 (Exclusive Self-Attention) ===
-        # Make attention output orthogonal to the token's own value vector (2 lines, drop-in)
-        Vn = F.normalize(V[:, :, -seq_len:, :] if kv_cache is not None else V, dim=-1)
-        attn_output = attn_output - (attn_output * Vn).sum(dim=-1, keepdim=True) * Vn
+        v_self = V[:, :, -seq_len:, :] if kv_cache is not None else V
+        attn_output = _xsa_project_out(attn_output, v_self).to(V.dtype)
         # =============================================================================
 
         # Transpose back and reshape
@@ -307,18 +322,18 @@ class ProbabilisticAttention(nn.Module):
         Q = self.pos(Q, seq_len)
         K = self.pos(K, seq_len)
                 
-        # Construct efficient mask for SDPA if existence_probs provided
+        # Construct efficient mask in float32 for numerical accuracy, then match Q.dtype for SDPA
         attn_bias = None
         if causal:
-            attn_bias = torch.full((seq_len, seq_len), float('-inf'), device=x.device, dtype=Q.dtype).triu(1)
+            attn_bias = torch.full((seq_len, seq_len), float('-inf'), device=x.device, dtype=torch.float32).triu(1)
             attn_bias = attn_bias.unsqueeze(0).expand(batch_size, seq_len, seq_len)
             if existence_probs is not None:
                 attn_bias = attn_bias.masked_fill(~(existence_probs > 0).unsqueeze(1), float('-inf'))
             attn_bias = attn_bias.unsqueeze(1)
         elif existence_probs is not None:
             # exist_probs shape: (B, T)
-            # Work in log space for numerical stability
-            log_exist = torch.log(existence_probs.clamp(min=1e-20))
+            # Work in float32 log space for numerical stability
+            log_exist = torch.log(existence_probs.float().clamp(min=1e-20))
             
             # Compute log(p[k]) - log(p[q])
             # Broadcast to (B, T, T)
@@ -338,44 +353,43 @@ class ProbabilisticAttention(nn.Module):
             attn_bias = attn_bias.unsqueeze(1)
 
         if isolated_prefix > 0:
-            wall = torch.zeros(seq_len, seq_len, device=x.device, dtype=Q.dtype)
+            wall = torch.zeros(seq_len, seq_len, device=x.device, dtype=torch.float32)
             wall[:isolated_prefix, isolated_prefix:] = float('-inf')
             if queries_apart:
                 wall[isolated_prefix:, isolated_prefix:] = float('-inf')
                 wall.diagonal().zero_()
             attn_bias = wall if attn_bias is None else attn_bias + wall
 
-        # Apply Scaled Dot Product Attention (uses FlashAttention/MemoryEfficient kernels if available)
+        sdpa_mask = None if attn_bias is None else attn_bias.to(Q.dtype)
+
+        # Apply Scaled Dot Product Attention (uses FlashAttention/MemoryEfficient kernels; softmax accumulates in fp32)
         attn_output = F.scaled_dot_product_attention(
             Q, K, V,
-            attn_mask=attn_bias,
+            attn_mask=sdpa_mask,
             dropout_p=self.dropout.p if self.training else 0.0,
             scale=self.scale
         )
 
-        # === XSA: main trick from https://arxiv.org/abs/2603.09078 (Exclusive Self-Attention) ===
-        # Make attention output orthogonal to the token's own value vector (2 lines, drop-in)
-        Vn = F.normalize(V, dim=-1)
-        attn_output = attn_output - (attn_output * Vn).sum(dim=-1, keepdim=True) * Vn
-        # =============================================================================
+        # === XSA in float32: avoids 16-bit cancellation on attention sinks ===
+        attn_output = _xsa_project_out(attn_output, V)
+        # =====================================================================
 
         # Zero out attention output for invalid queries (rows)
-        # We do this post-hoc to avoid NaN issues from masking rows with -inf in SDPA
         if existence_probs is not None:
             q_valid = (existence_probs > 0).view(batch_size, 1, seq_len, 1)
             attn_output = attn_output * q_valid
 
         if Config.GATED_ATTENTION: 
-            Y_heads = attn_output  # [B, nhead, T, d_k] : SDPA output per head
+            Y_heads = attn_output  # float32 [B, nhead, T, d_k]
 
-            # G1 Gating: query-dependent sigmoid gate (from pre-norm input X)
-            gate_input = self.gate_proj(x)  
+            # G1 Gating: compute sigmoid in float32 so gates near 0 or 1 never saturate to exact 1.0/0.0 in bf16
+            gate_input = self.gate_proj(x).float()
             gate_input = gate_input.view(batch_size, seq_len, self.n_heads, self.d_k)  
-            gate = torch.sigmoid(gate_input).transpose(1, 2)  # Elementwise sigmoid
-            Y_gated = Y_heads * gate  # [B, nhead, T, d_k] : Head-specific multiplicative gating
+            gate = torch.sigmoid(gate_input).transpose(1, 2)
+            Y_gated = Y_heads * gate
 
             # Concatenate heads and output projection
-            attn_output = Y_gated.transpose(1, 2).contiguous().view(batch_size, seq_len, self.d_model)  # [B, T, d_model]
+            attn_output = Y_gated.transpose(1, 2).contiguous().view(batch_size, seq_len, self.d_model)
         else: 
             # Transpose back and reshape
             attn_output = attn_output.transpose(1, 2).contiguous()
@@ -426,19 +440,19 @@ class ProbabilisticAttention(nn.Module):
         Q = self.pos(Q, seq_len2)
         K = self.pos(K, seq_len1)
         
-        # Compute attention scores
-        scores = torch.matmul(Q, K.transpose(-2, -1)) * self.scale  # (batch_size, n_heads, seq_len2, seq_len1)
+        # Compute attention scores and softmax in float32 for precision near 0 and 1
+        scores = torch.matmul(Q, K.transpose(-2, -1)).float() * self.scale  # (batch_size, n_heads, seq_len2, seq_len1)
         
         # Apply existence probability masking
         if seq1_exist_probs is not None and seq2_exist_probs is not None:
-            seq2_exist = seq2_exist_probs.view(batch_size, 1, seq_len2, 1)  # (batch_size, 1, seq_len2, 1)
-            seq1_exist = seq1_exist_probs.view(batch_size, 1, 1, seq_len1)  # (batch_size, 1, 1, seq_len1)
+            seq2_exist = seq2_exist_probs.float().view(batch_size, 1, seq_len2, 1)
+            seq1_exist = seq1_exist_probs.float().view(batch_size, 1, 1, seq_len1)
             
             # Create validity mask for hard masking zeros
             valid_q = seq2_exist > 0  # (batch_size, 1, seq_len2, 1)
             valid_k = seq1_exist > 0  # (batch_size, 1, 1, seq_len1)
             
-            mask = self.zeros.expand_as(scores)  # (batch_size, n_heads, seq_len2, seq_len1)
+            mask = torch.zeros_like(scores)
             neg_inf = torch.finfo(scores.dtype).min
             
             # Hard mask: positions with existence=0 can't attend or be attended to
@@ -447,34 +461,35 @@ class ProbabilisticAttention(nn.Module):
             
             # Asymmetric scaling: key at position k affects query at position q
             # If k > q: multiply by P(k exists | q exists) = seq1_exist_probs[k] / seq2_exist_probs[q]
-            log_seq2_exist = torch.log(seq2_exist_probs.clamp(min=1e-20))  # (batch_size, seq_len2)
-            log_seq1_exist = torch.log(seq1_exist_probs.clamp(min=1e-20))  # (batch_size, seq_len1)
+            log_seq2_exist = torch.log(seq2_exist_probs.float().clamp(min=1e-20))
+            log_seq1_exist = torch.log(seq1_exist_probs.float().clamp(min=1e-20))
             
             # Create scaling matrix
-            log_seq1_keys = log_seq1_exist.unsqueeze(1).expand(-1, seq_len2, -1)  # (batch_size, seq_len2, seq_len1)
-            log_seq2_queries = log_seq2_exist.unsqueeze(2).expand(-1, -1, seq_len1)  # (batch_size, seq_len2, seq_len1)
+            log_seq1_keys = log_seq1_exist.unsqueeze(1).expand(-1, seq_len2, -1)
+            log_seq2_queries = log_seq2_exist.unsqueeze(2).expand(-1, -1, seq_len1)
             
-            scale_matrix = log_seq1_keys - log_seq2_queries  # (batch_size, seq_len2, seq_len1)
+            scale_matrix = log_seq1_keys - log_seq2_queries
             
             # Apply scaling only when key position > query position
-            key_after_query = (self.k_pos[:seq_len1].view(1, -1) > self.q_pos[:seq_len2].view(-1, 1))  # (seq_len2, seq_len1)
+            key_after_query = (self.k_pos[:seq_len1].view(1, -1) > self.q_pos[:seq_len2].view(-1, 1))
             scale_matrix = torch.where(
                 key_after_query.unsqueeze(0),
                 scale_matrix,
-                self.zeros.expand_as(scale_matrix)
+                torch.zeros_like(scale_matrix)
             )
             mask = mask + scale_matrix.unsqueeze(1)  # Add head dimension
             
             scores = scores + mask
         
-        # Apply softmax and dropout
-        attn_weights = F.softmax(scores, dim=-1).to(scores.dtype)
+        # Apply softmax in float32, then cast to V.dtype for matmul
+        attn_weights = F.softmax(scores, dim=-1)
         
         # Handle numerical issues
-        q_invalid = ~(seq2_exist_probs > 0).view(batch_size, 1, seq_len2, 1)
-        attn_weights = attn_weights.masked_fill(q_invalid, 0.0)
+        if seq2_exist_probs is not None:
+            q_invalid = ~(seq2_exist_probs > 0).view(batch_size, 1, seq_len2, 1)
+            attn_weights = attn_weights.masked_fill(q_invalid, 0.0)
         attn_weights = torch.nan_to_num(attn_weights, 0.0)
-        attn_weights = self.dropout(attn_weights)
+        attn_weights = self.dropout(attn_weights).to(V.dtype)
         
         # Apply attention to values
         attn_output = torch.matmul(attn_weights, V)  # (batch_size, n_heads, seq_len2, d_k)
@@ -577,8 +592,8 @@ class EfficientLocalAttention(nn.Module):
             k_unfolded = k_with_pos.squeeze(1).reshape(batch_size, self.n_heads, seq_len, self.effective_window_size, self.d_head)
             k_unfolded = k_unfolded.transpose(-1, -2)  # [B, H, L, W, D] -> [B, H, L, D, W]
         
-        # Scores
-        scores = torch.einsum('bhqd,bhqdw->bhqw', q, k_unfolded) * self.scale
+        # Scores and softmax in float32 for precision near 0 and 1
+        scores = (torch.einsum('bhqd,bhqdw->bhqw', q, k_unfolded)).float() * self.scale
         
         # Clamp scores for stability
         scores = torch.clamp(scores, min=-60.0, max=60.0)
@@ -593,29 +608,27 @@ class EfficientLocalAttention(nn.Module):
             local_attn_mask = local_attn_mask.masked_fill(mask_unfolded, 0.0)
             scores = scores + local_attn_mask
         
-        # Improved softmax handling to avoid NaNs and stabilize gradients
+        # Improved softmax handling in float32 to avoid NaNs and preserve tail precision
         max_scores = scores.max(dim=-1, keepdim=True)[0]
         all_masked = (max_scores == float('-inf'))
         attn_weights = torch.zeros_like(scores)
         non_masked = ~all_masked.squeeze(-1)
         if non_masked.any():
-            attn_weights[non_masked] = F.softmax(scores[non_masked], dim=-1).to(scores.dtype)
+            attn_weights[non_masked] = F.softmax(scores[non_masked], dim=-1)
         attn_weights = torch.nan_to_num(attn_weights, nan=0.0)
-        attn_weights = self.dropout(attn_weights)
+        attn_weights = self.dropout(attn_weights).to(v_unfolded.dtype)
         
         # Output
         attn_output = torch.einsum('bhqw,bhqdw->bhqd', attn_weights, v_unfolded)
         
-        # === XSA: main trick from https://arxiv.org/abs/2603.09078 (Exclusive Self-Attention) ===
-        # Make attention output orthogonal to the token's own value vector (2 lines, drop-in)
-        Vn = F.normalize(v, dim=-1)
-        attn_output = attn_output - (attn_output * Vn).sum(dim=-1, keepdim=True) * Vn
-        # =============================================================================
+        # === XSA in float32 ===
+        attn_output = _xsa_project_out(attn_output, v)
+        # ======================
 
         if Config.GATED_ATTENTION:
-            Y_heads = attn_output  # [B, nhead, T, d_head] : SDPA output per head
+            Y_heads = attn_output  # float32 [B, nhead, T, d_head]
 
-            gate_input = self.gate_proj(x)
+            gate_input = self.gate_proj(x).float()
             gate_input = gate_input.view(batch_size, seq_len, self.n_heads, self.d_head)
             gate = torch.sigmoid(gate_input).transpose(1, 2)
             Y_gated = Y_heads * gate
@@ -652,7 +665,9 @@ class SwiGLU(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         a, b = self.w_in(x).chunk(2, dim=-1)
-        return self.drop(self.w_out(self.drop(F.silu(a) * b)))
+        # Keep SiLU gating (a * sigmoid(a) * b) in float32 so values near 0 and 1 keep full precision
+        gated = F.silu(a.float()) * b.float()
+        return self.drop(self.w_out(self.drop(gated)))
 
 
 def make_feed_forward(d_model: int, d_ff: int, dropout: float = 0.0) -> nn.Module:
@@ -728,11 +743,11 @@ class TransformerLayer(nn.Module):
         if not is_linear and self.compute_eos_fn is not None:
             existence_probs, attn_out = self.compute_eos_fn(attn_out)
         
-        x = residual + attn_out
+        x = residual.float() + attn_out.float()
         residual = x
         x = self.norm2(x)
         x = self.ff(x)
-        x = residual + x
+        x = residual + x.float()
         return existence_probs, x
 
     def cross_encode(
@@ -757,14 +772,14 @@ class TransformerLayer(nn.Module):
         # Cross-attention: seq1 queries attend to seq2 keys/values
         attn_output = self.self_attn.cross_forward(seq2, seq1, seq2_exist_probs, seq1_exist_probs)
         
-        # Residual connection and layer normalization
-        output = self.norm1(seq1 + attn_output)
+        # Residual connection and layer normalization (keep residual stream float32)
+        output = self.norm1(seq1.float() + attn_output.float())
         
         # Feedforward with full sequential model (including GELU)
         ff_output = self.ff(output)
         
         # Second residual connection and layer normalization
-        output = self.norm2(output + ff_output)
+        output = self.norm2(output + ff_output.float())
         
         return output
     
@@ -788,13 +803,13 @@ class TransformerLayer(nn.Module):
             x = self.self_attn(x)
             new_cache = None
             
-        x = residual + x
+        x = residual.float() + x.float()
         
         # Feedforward
         residual = x
         x = self.norm2(x)
         x = self.ff(x)
-        x = residual + x
+        x = residual + x.float()
         
         if return_cache:
             return x, new_cache
@@ -1000,41 +1015,37 @@ class AutoregressiveDecoder:
     
     def forward_full(self, x):
         """Teacher-forced causal forward using only the selected layers."""
-        for layer in self.all_layers:
-            residual = x
-            normed = layer.norm1(x)
-            attn = layer.self_attn
-            B, L, D = normed.shape
+        with _stack_precision():
+            for layer in self.all_layers:
+                residual = x.float()
+                normed = layer.norm1(residual)
+                attn = layer.self_attn
+                B, L, D = normed.shape
 
-            qkv = attn.W_qkv(normed)
-            qkv = qkv.reshape(B, L, 3, attn.n_heads, attn.d_k).permute(2, 0, 3, 1, 4)
-            Q, K, V = qkv[0], qkv[1], qkv[2]
-            Q = attn.pos(Q, L)
-            K = attn.pos(K, L)
+                qkv = attn.W_qkv(normed)
+                qkv = qkv.reshape(B, L, 3, attn.n_heads, attn.d_k).permute(2, 0, 3, 1, 4)
+                Q, K, V = qkv[0], qkv[1], qkv[2]
+                Q = attn.pos(Q, L)
+                K = attn.pos(K, L)
 
-            attn_out = F.scaled_dot_product_attention(Q, K, V, is_causal=True)
+                attn_out = F.scaled_dot_product_attention(Q, K, V, is_causal=True)
+                attn_out = _xsa_project_out(attn_out, V)
 
-            # === XSA: main trick from https://arxiv.org/abs/2603.09078 (Exclusive Self-Attention) ===
-            # Make attention output orthogonal to the token's own value vector (2 lines, drop-in)
-            Vn = F.normalize(V, dim=-1)
-            attn_out = attn_out - (attn_out * Vn).sum(dim=-1, keepdim=True) * Vn
-            # =============================================================================
+                if hasattr(attn, 'gate_proj') and attn.gate_proj is not None:
+                    gate = torch.sigmoid(
+                        attn.gate_proj(normed).float().view(B, L, attn.n_heads, attn.d_k).transpose(1, 2)
+                    )
+                    attn_out = attn_out * gate
 
-            if hasattr(attn, 'gate_proj') and attn.gate_proj is not None:
-                gate = torch.sigmoid(
-                    attn.gate_proj(normed).view(B, L, attn.n_heads, attn.d_k).transpose(1, 2)
-                )
-                attn_out = attn_out * gate
+                attn_out = attn_out.transpose(1, 2).contiguous().view(B, L, D)
+                x = residual + attn.W_o(attn_out).float()
 
-            attn_out = attn_out.transpose(1, 2).contiguous().view(B, L, D)
-            x = residual + attn.W_o(attn_out)
+                residual = x
+                x = layer.norm2(x)
+                x = layer.ff(x)
+                x = residual + x.float()
 
-            residual = x
-            x = layer.norm2(x)
-            x = layer.ff(x)
-            x = residual + x
-
-        return self.last_norm(x)
+            return self.last_norm(x).float()
 
 # Backward compatibility classes that use the unified Transformer
 class TransformerEncoder(Transformer):

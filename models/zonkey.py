@@ -148,9 +148,10 @@ class PlZonkey(pl.LightningModule):
 
     def _average_gradients(self):
         """Replace every gradient by its mean over the ranks: the gradient of the mean loss over all
-        the GPUs' documents. One buffer and one all_reduce per step (0.7 GB at 184M parameters).
-        A parameter one rank did not use (no gradient there) counts as zero, as the optimizers
-        treat it on one GPU. Every rank then takes the identical optimizer step."""
+        the GPUs' documents. Averaged in 64 MiB float32 buckets (~64 MiB peak instead of 0.74 GiB
+        for all 185M parameters at once). A parameter one rank did not use (no gradient there)
+        counts as zero, as the optimizers treat it on one GPU. Every rank then takes the identical
+        optimizer step."""
         world = self._world()
         if world <= 1:
             return
@@ -158,14 +159,30 @@ class PlZonkey(pl.LightningModule):
         for p in params:
             if p.grad is None:
                 p.grad = torch.zeros_like(p)
-        flat = torch.cat([p.grad.reshape(-1).float() for p in params])
-        dist.all_reduce(flat, op=dist.ReduceOp.SUM)
-        flat.div_(world)
-        offset = 0
+        bucket_limit = 16 * 1024 * 1024  # 64 MiB in float32 elements
+        bucket, bucket_elems = [], 0
+
+        def flush_bucket():
+            if not bucket:
+                return
+            flat = torch.cat([p.grad.reshape(-1).float() for p in bucket])
+            dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+            flat.div_(world)
+            offset = 0
+            for p in bucket:
+                n = p.numel()
+                p.grad.copy_(flat[offset:offset + n].view_as(p.grad))
+                offset += n
+            bucket.clear()
+
         for p in params:
             n = p.numel()
-            p.grad.copy_(flat[offset:offset + n].view_as(p.grad))
-            offset += n
+            if bucket and bucket_elems + n > bucket_limit:
+                flush_bucket()
+                bucket_elems = 0
+            bucket.append(p)
+            bucket_elems += n
+        flush_bucket()
 
     @torch.no_grad()
     def _resync_parameters(self, log_step):
@@ -355,13 +372,24 @@ class PlZonkey(pl.LightningModule):
             return False
         else:
             peak_gb = torch.cuda.max_memory_allocated() / 1024**3
-            pct = 100 * peak_gb / total_gb
-            print(f"\n  Peak memory:  {peak_gb:.2f} GB / {total_gb:.2f} GB ({pct:.1f}%)")
-            print(f"  Headroom:     {total_gb - peak_gb:.2f} GB")
-            if pct > 95:
-                print(f"  WARNING: >95% usage. Will likely cause slowdowns or OOM on some batches.")
-            elif pct > 85:
-                print(f"  CAUTION: >85% usage. May slow down under memory pressure.")
+            num_gpus = max(1, int(getattr(Config, "NUM_GPUS", 1) or 1))
+            param_bytes = sum(p.numel() * 4 for p in self.model.parameters() if p.requires_grad)
+            # Rank 0 in multi-GPU also holds (num_gpus - 1) ~0.52 GB NCCL peer contexts, EMA (~1x fp32
+            # params if not yet initialized), and optimizer moments (~1.5x fp32 params if fresh).
+            nccl_gb = (num_gpus - 1) * 0.52 if num_gpus > 1 else 0.0
+            ema_gb = (param_bytes / 1024**3) if (getattr(Config, "USE_EMA", False) and self._ema is None) else 0.0
+            est_rank0_gb = peak_gb + nccl_gb + ema_gb
+            pct = 100 * est_rank0_gb / total_gb
+            print(f"\n  Peak memory (1-GPU fwd+bwd): {peak_gb:.2f} GB / {total_gb:.2f} GB")
+            if num_gpus > 1 or ema_gb > 0:
+                print(f"  Est. Rank-0 peak ({num_gpus} GPU):  {est_rank0_gb:.2f} GB / {total_gb:.2f} GB ({pct:.1f}%) "
+                      f"[+{nccl_gb:.2f} GB NCCL peers, +{ema_gb:.2f} GB EMA]")
+            print(f"  Headroom:                    {total_gb - est_rank0_gb:.2f} GB")
+            if pct > 96:
+                print(f"  WARNING: >96% estimated Rank-0 usage. Likely to OOM on worst-case batches.")
+                return False
+            elif pct > 88:
+                print(f"  CAUTION: >88% usage. Monitor Rank-0 headroom closely.")
             else:
                 print(f"  Looks safe for training.")
             print()

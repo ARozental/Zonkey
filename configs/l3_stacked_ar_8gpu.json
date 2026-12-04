@@ -1,0 +1,273 @@
+{
+    "AGENT_LEVELS": 3,
+    "MAX_DOC_LENGTHS": [
+        2048,
+        304,
+        128,
+        48
+    ],
+    "MAX_SEQ_LENGTHS": [
+        27,
+        16,
+        16
+    ],
+    "BATCH_SIZE": 24,
+    "NUM_UPWARD_LAYERS": [
+        8,
+        7,
+        4
+    ],
+    "NUM_DECOMPRESSOR_LAYERS": [
+        1,
+        1,
+        1
+    ],
+    "NUM_SPLITTER_LAYERS": [
+        1,
+        1,
+        1
+    ],
+    "NUM_DENOISER_LAYERS": [
+        8,
+        7,
+        4
+    ],
+    "COMPRESSION_VECTORS": [
+        4,
+        2,
+        2
+    ],
+    "D_MODEL": [
+        128,
+        512,
+        1024
+    ],
+    "MAX_SEQUENCES_PER_BATCH": [
+        5152,
+        1680,
+        504
+    ],
+    "NUM_HEADS": [
+        4,
+        8,
+        16
+    ],
+    "FF_DIM_RATIO": [
+        4,
+        4,
+        3
+    ],
+    "LEARNING_RATE": 0.00022,
+    "MUON_LR": 0.0032,
+    "MUON_WEIGHT_DECAY": 0.01,
+    "LR_SCHEDULE": "exponential",
+    "WARMUP_STEPS": 400,
+    "RESUME_WARMUP_STEPS": 100,
+    "LR_DECAY_STEPS": 120000,
+    "MIN_LR_RATIO": 0.1,
+    "USE_MUON": true,
+    "POS": "rope",
+    "EPS": 1e-07,
+    "COVERAGE_WEIGHT": [
+        0.02,
+        0.02,
+        0.02
+    ],
+    "SAVE_EVERY_N_STEPS": 5000,
+    "SAVE_LATEST_EVERY_N_STEPS": 500,
+    "PRINT_EVERY_N_STEPS": 2500,
+    "EMA_DECAY": 0.9995,
+    "MAX_EPOCHS": 4,
+    "COMPRESSION_PENALTY": [
+        0.5,
+        2.1,
+        2.1
+    ],
+    "GRAD_CLIP_VAL": 1.0,
+    "DRIFTING_QUEUE_SIZE": [
+        4096,
+        4096,
+        4096
+    ],
+    "DRIFTING_NUM_RANDOM": [
+        128,
+        32,
+        32
+    ],
+    "MLM_WEIGHT": [
+        0.23,
+        0.26,
+        0.35
+    ],
+    "DIRTY_MLM_WEIGHT": [
+        0.23,
+        0.27,
+        0.33
+    ],
+    "DIRTY_RECONSTRUCTION_WEIGHT": [
+        2.0,
+        2.0,
+        2.0
+    ],
+    "CLEAN_RECONSTRUCTION_WEIGHT": [
+        2.0,
+        2.0,
+        2.0
+    ],
+    "NOISE_STEP_SIZE": [
+        0.05,
+        0.05,
+        0.05
+    ],
+    "NOISE_LAST_STEP_SIZE": [
+        0.05,
+        0.05,
+        0.05
+    ],
+    "NUM_FAKE_NEGATIVES": [
+        8,
+        0,
+        0
+    ],
+    "INTERFACE_CONSISTENCY_WEIGHT": [
+        0.0,
+        1.0,
+        1.0
+    ],
+    "INTERFACE_CONSISTENCY_SAMPLES": 128,
+    "EXISTS_WEIGHT": [
+        0.5,
+        0.5,
+        0.5
+    ],
+    "LEVEL_LOSS_WEIGHT": [
+        1,
+        1,
+        1
+    ],
+    "FLOW_VELOCITY_WEIGHT": [
+        1.0,
+        1.0,
+        1.0
+    ],
+    "MIN_SEGMENT_LENGTH": [
+        4,
+        2,
+        2
+    ],
+    "CLEAN_NOISE_T_RANGE": [
+        0.0001,
+        0.03
+    ],
+    "CLEAN_NOISE_EXACT_FRACTION": 0.25,
+    "CLEAN_NEIGHBOR_FRACTION": 0.5,
+    "CLEAN_NEIGHBOR_MAX_STEP": 0.4,
+    "DETACH_GENERATIVE_TARGETS": true,
+    "IDENTIFIABILITY_GATE": true,
+    "IDENTIFIABILITY_POOL": [
+        384,
+        64,
+        64
+    ],
+    "SHARE_TOTAL_FLOOR": 0.5,
+    "BOUNDARY_HEAD_READS_DRAFT": [
+        true,
+        true,
+        true
+    ],
+    "ONE_LEVEL_GRADIENTS": true,
+    "PARALLEL_DRAFT": true,
+    "DECOMPRESSOR_ENCODER": true,
+    "DECOMPRESSOR_QUERIES_APART": true,
+    "EXISTENCE_PER_LAYER": true,
+    "EXISTS_LAYER_WEIGHT": [
+        1.0,
+        1.0,
+        1.0
+    ],
+    "DIAGNOSTICS_EVERY_N_STEPS": 250,
+    "EMPTY_CACHE_EVERY_N_STEPS": 50,
+    "USE_GRADIENT_CHECKPOINTING": true,
+    "GRADIENT_CHECKPOINT_SCOPE": "stack_layers",
+    "GRAD_ACCUMULATION_STEPS": 1,
+    "PRECISION": "32-true",
+    "STITCHER": true,
+    "STITCHER_REFINE": false,
+    "STITCHER_SEQUENCE_LOSS": false,
+    "STITCHER_NULL_LOSSES": false,
+    "MLM_LOSSES": true,
+    "MLM_ALT_PASSES": 2,
+    "MLM_ALT_FRACTION": 0.25,
+    "MINED_NEGATIVES_K": 16,
+    "FM_PASS": false,
+    "DIRTY_TRUE_CODE_PROB": 0.5,
+    "DIRTY_SELF_COND_PROB": 0.5,
+    "DIRTY_FLOW_LOSS": true,
+    "FAST_OPTIMIZER": true,
+    "STACK_BF16": false,
+    "SAMPLER": [
+        "ode",
+        "renoise",
+        "renoise"
+    ],
+    "SAMPLE_STEPS": [
+        30,
+        400,
+        400
+    ],
+    "SPLITTER_WINDOW_SIZE": [
+        16,
+        16,
+        16
+    ],
+    "BETA": [
+        2.5,
+        3.2,
+        3.2
+    ],
+    "NUM_WORKERS": 8,
+    "TOKEN_EMBEDDING_SIZE": 128,
+    "DDMM_PATH_WEIGHT": [
+        0.15,
+        0.15,
+        0.15
+    ],
+    "MISSED_BOUNDARY": 0.0,
+    "MAX_BOS_PROB": 0.99,
+    "BOS_LOGIT_BAND": [
+        0.0003,
+        0.9995
+    ],
+    "BOS_LOGIT_REG_WEIGHT": [
+        0.0005,
+        0.002
+    ],
+    "BOS_SAMPLE_LOGIT_SCALE": 2.0,
+    "COVERAGE_SKIP_SAME_TEXT": true,
+    "MLM_SHARE_MEAN": true,
+    "ARC_PATH_EXACT": true,
+    "FF_ACTIVATION": "swiglu",
+    "MUON_NEURON_NORM": true,
+    "MUON_NEURON_BETA2": 0.95,
+    "MAX_STEPS": 3000000,
+    "RATE_TERM": "price",
+    "RATE_PRICE_RAMP_STEPS": 800,
+    "AR_RAMP_START": 1000,
+    "AR_RAMP_STEPS": 1500,
+    "AR_WEIGHT": [
+        0.0,
+        0.1,
+        0.1
+    ],
+    "AR_RECONSTRUCTION_WEIGHT": [
+        0.0,
+        0.025,
+        0.025
+    ],
+    "AR_RANDOM_NEGATIVES": 64,
+    "AR_GUESS_NEGATIVES": 3,
+    "AR_GUESS_WEIGHT": 0.0,
+    "NUM_GPUS": 8,
+    "DDP_RESYNC_EVERY_N_STEPS": 250,
+    "DDP_TIMEOUT_SECONDS": 180
+}

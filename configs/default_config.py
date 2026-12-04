@@ -110,6 +110,9 @@ class Config:
     # ddp/param_spread, the largest absolute difference) and rank 0's are copied to all, so that
     # rounding differences between GPUs cannot accumulate. 0: never.
     DDP_RESYNC_EVERY_N_STEPS = 500
+    # Collective timeout (seconds) for multi-GPU runs so a single-rank failure aborts within
+    # minutes instead of waiting PyTorch's 30-minute default.
+    DDP_TIMEOUT_SECONDS = 180
     # > 0: also keep one rolling checkpoint "latest.ckpt", rewritten this often, next to the
     # numbered ones of SAVE_EVERY_N_STEPS (for machines that can be taken away: spot instances).
     SAVE_LATEST_EVERY_N_STEPS = 0
@@ -376,6 +379,7 @@ class Config:
     FAST_OPTIMIZER = True
     # bf16 autocast inside the transformer stacks only; their outputs and every loss stay fp32.
     STACK_BF16 = False
+    STACK_DTYPE = None  # optional override: "bf16" or "fp16"
 
     # ---- Component switches (defaults = the full method; the ablations turn them off) ----
     # Stitcher: training losses (clean-pass position/sequence, null_*) and generation assembly.

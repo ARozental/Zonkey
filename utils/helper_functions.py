@@ -232,7 +232,9 @@ def make_trainer_config(time_now):
         "plugins": [SameDirCheckpointIO()],
     }
     if devices > 1:
-        trainer_config["strategy"] = ManualSyncDDPStrategy()
+        ddp_timeout = max(30, int(getattr(Config, "DDP_TIMEOUT_SECONDS", 180) or 180))
+        os.environ.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", str(ddp_timeout))
+        trainer_config["strategy"] = ManualSyncDDPStrategy(timeout=timedelta(seconds=ddp_timeout))
         # data/wiki_chars.py gives every rank its own share of the documents (ShardedShuffleSampler).
         trainer_config["use_distributed_sampler"] = False
     if Config.MAX_EPOCHS and Config.MAX_EPOCHS > 0 and not Config.MAX_STEPS:
@@ -573,6 +575,7 @@ def calculate_mean_similarity(compressed: torch.Tensor, doc_ids: torch.Tensor) -
 # -----------------------------------------------------------------------------
 # TensorBoard utility
 # -----------------------------------------------------------------------------
+from datetime import datetime, timedelta
 from pathlib import Path
 import os, socket, subprocess, sys
 
