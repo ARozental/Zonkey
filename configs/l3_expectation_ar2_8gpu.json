@@ -286,8 +286,14 @@
         2
     ],
     "AR_SNAP_TARGET": true,
+    "AR_RAMP_START": 2000,
+    "AR_RAMP_STEPS": 2000,
     "AR_RANDOM_NEGATIVES": 256,
     "AR_GUESS_NEGATIVES": 3,
     "AR_GUESS_WEIGHT": 0.0,
-    "ISOTROPY_WEIGHT": null
+    "ISOTROPY_WEIGHT": [
+        0.075,
+        0.075,
+        0.075
+    ]
 }

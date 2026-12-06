@@ -276,7 +276,11 @@ def expectation_attention_weights(scores: torch.Tensor, existence_probs: torch.T
     may attend at all (the decoding stacks' isolated prefix); every query must be allowed its
     own position. Returns float32 weights [B, H, T, T]; call it with autocast off.
     The cumulative sums are products with constant triangular matrices: plain matmuls, nothing
-    for the compiler to unroll. Scores enter as exp(score - the row's best score), and a score
+    for the compiler to unroll. Where float32 matmuls run in TF32 (CUDA with
+    torch.set_float32_matmul_precision("high"), as scripts/train.py sets it) their inputs are
+    rounded to 10 bits: every weight is then right to about 1e-3 of ITSELF, so rows sum to one
+    within about 1e-3 and the bound on the keys behind the query holds to the same relative
+    error (measured on a GPU: row sums off by 8e-4, against 5e-7 in IEEE float32). Scores enter as exp(score - the row's best score), and a score
     more than 30 below the row's best counts as 30 below: that bounds every intermediate of the
     backward pass in float32, and it changes a weight by more than 1e-13 only for a query whose
     keys up to some end ALL score 30 below a key behind that end (those keys then share that
@@ -291,8 +295,9 @@ def expectation_attention_weights(scores: torch.Tensor, existence_probs: torch.T
     end_mass = (p - following).clamp_min(0.0)                      # P(E = e), [B, T]
     # P(E = e | E >= q), [B, q, e]: the masses from q on over their sum. That sum is existence[q]
     # where the existence does not rise; taking the sum keeps every row a distribution anyway.
-    survive = torch.matmul(end_mass, lower)                        # sum_{e >= q} P(E = e), [B, T]
-    cond = end_mass[:, None, :] * upper / survive.clamp_min(1e-30)[:, :, None]
+    # Summed elementwise, not as a matmul: exact float32 also where matmuls run in TF32.
+    cond = end_mass[:, None, :] * upper
+    cond = cond / cond.sum(dim=-1, keepdim=True).clamp_min(1e-30)
     valid = (p > 0)[:, None, None, :]
     if allowed is not None:
         valid = valid & allowed[None, None]
@@ -427,8 +432,8 @@ class ProbabilisticAttention(nn.Module):
                 if queries_apart:
                     allowed[isolated_prefix:, isolated_prefix:] = False
                     allowed.fill_diagonal_(True)
-            # float32 whatever precision the stack runs in (_stack_precision): the sums over the
-            # keys and over the unit's end need the mantissa.
+            # Never in 16 bits, whatever precision the stack runs in (_stack_precision): the sums
+            # over the keys and over the unit's end span many orders of magnitude.
             if Q.is_cuda and torch.is_autocast_enabled():
                 with torch.autocast("cuda", enabled=False):
                     scores = torch.matmul(Q.float(), K.float().transpose(-2, -1)) * self.scale

@@ -505,7 +505,8 @@ class ZonkeyLayer(nn.Module):
         the geodesic (noise_level=0 -> x, noise_level=1 -> noise). Stays on the sphere."""
         return self.flow_interpolate(x, noise_level)[0]
     
-    def ar_decode_passes(self, code: torch.Tensor, passes: Optional[int] = None, through_estimate: bool = True):
+    def ar_decode_passes(self, code: torch.Tensor, passes: Optional[int] = None, through_estimate: bool = True,
+                         handed: Optional[list] = None, return_estimates: bool = False):
         """Decode a code predicted by the level above's AR pass, as training and ar_generate both
         do it. Pass 1: the predicted code in the code slot, the empty self-condition, ar_time_token
         on the time embedding at t=0 (the one pass every AR run so far used). Each further pass
@@ -515,23 +516,28 @@ class ZonkeyLayer(nn.Module):
 
         Returns [(sequence, existence)] per pass. through_estimate False: the code handed from a
         pass to the next carries no gradient (each pass is trained on its own input, as the DDMM
-        pass is trained on its no-grad estimate)."""
+        pass is trained on its no-grad estimate). handed: the codes for passes 2.. when the caller
+        already has them (the same decode run a second time for another gradient route: its
+        compress would repeat the first run's to the bit). return_estimates: also return them."""
         tokens = [self.ar_time_token] + (list(self.ar_extra_time_tokens) if self.ar_extra_time_tokens is not None else [])
         if passes is not None:
             tokens = tokens[:max(1, int(passes))]
         t0 = torch.zeros(code.shape[0], device=code.device, dtype=code.dtype)
-        outs, x, sc = [], code, None
+        outs, estimates, x, sc = [], [], code, None
         for i, token in enumerate(tokens):
             sequence, real = self.compressed_to_denoised(x, t0, self_cond=sc, time_token=token)
             outs.append((sequence, real))
             if i + 1 < len(tokens):
-                if through_estimate:
+                if handed is not None:
+                    x = handed[i]
+                elif through_estimate:
                     x = self.compress(sequence, real)
                 else:
                     with torch.no_grad():
                         x = self.compress(sequence, real)
+                estimates.append(x)
                 sc = x
-        return outs
+        return (outs, estimates) if return_estimates else outs
 
     def _set_existence_rule(self):
         """Config.PROBABILISTIC_ATTENTION on this level's three stacks that attend with a soft
@@ -1583,8 +1589,11 @@ class ZonkeyLayer(nn.Module):
             # Parent term (C4a, C4b): the child is frozen, so this gradient reaches only this
             # level, through every pass and the compress between them.
             with _frozen_parameters(lower):
-                student_passes = lower.ar_decode_passes(predicted, n_pass, through_estimate=True)
-            child_passes = lower.ar_decode_passes(predicted.detach(), n_pass, through_estimate=False)
+                student_passes, estimates = lower.ar_decode_passes(
+                    predicted, n_pass, through_estimate=True, return_estimates=True)
+            # The child term decodes the same values again (its gradient goes into the child, not
+            # into this level): the codes between its passes are the ones just computed.
+            child_passes = lower.ar_decode_passes(predicted.detach(), n_pass, handed=[e.detach() for e in estimates])
         else:
             # Parent term (C4a, C4b): the child is frozen, so this gradient reaches only this level.
             with _frozen_parameters(lower):
@@ -1611,9 +1620,18 @@ class ZonkeyLayer(nn.Module):
         child_teacher_sequence, child_teacher_real, child_weight = teacher_sequence, teacher_real, right_pick
         if snap:
             with torch.no_grad():
-                picked = self._reshape_as_lower_compressed(bank["codes"][nearest].to(target.dtype))
-                picked = torch.where(right_pick.bool().view(-1, 1, 1), target, picked)
-                child_teacher_sequence, child_teacher_real = lower.compressed_to_denoised(picked, t0, self_cond=None)
+                # On a right pick the target is the true child's teacher decode, already made;
+                # only the other slots need the decode of their nearest bank code.
+                wrong_rows = (right_pick < 0.5).nonzero(as_tuple=True)[0]
+                if wrong_rows.numel() > 0:
+                    if wrong_rows.numel() == 1:
+                        wrong_rows = wrong_rows.repeat(2)      # a batch of one would be its own compiled variant
+                    picked = self._reshape_as_lower_compressed(bank["codes"][nearest[wrong_rows]].to(target.dtype))
+                    picked_sequence, picked_real = lower.compressed_to_denoised(
+                        picked, t0[:wrong_rows.shape[0]], self_cond=None)
+                    child_teacher_sequence, child_teacher_real = teacher_sequence.clone(), teacher_real.clone()
+                    child_teacher_sequence[wrong_rows] = picked_sequence.to(child_teacher_sequence.dtype)
+                    child_teacher_real[wrong_rows] = picked_real.to(child_teacher_real.dtype)
                 child_weight = torch.ones_like(right_pick)
 
         # Content weight: the teacher's existence on the positions generation keeps.

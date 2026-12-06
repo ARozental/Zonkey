@@ -354,6 +354,11 @@ def test_decode_passes():
                 assert torch.allclose(both[1][0], second, atol=1e-6) and torch.allclose(both[1][1], second_real, atol=1e-6)
                 assert not torch.allclose(second, first, atol=1e-4)
                 assert torch.equal(lower.ar_decode_passes(codes)[1][0], both[1][0]), "no noise: a function of the code"
+                # a caller that already holds the code between the passes hands it in: the same decode
+                outs, estimates = lower.ar_decode_passes(codes, return_estimates=True)
+                assert len(estimates) == 1 and torch.equal(estimates[0], estimate)
+                handed = lower.ar_decode_passes(codes, handed=estimates)
+                assert torch.equal(handed[0][0], outs[0][0]) and torch.equal(handed[1][0], outs[1][0])
             # the gradient runs through the code handed from pass to pass, or stops there
             c = codes.clone().requires_grad_(True)
             (g,) = torch.autograd.grad(lower.ar_decode_passes(c, through_estimate=True)[-1][0].sum(), c)
