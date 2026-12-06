@@ -137,9 +137,10 @@ def test_in_the_model():
             _, losses = model.forward({"full_texts": texts})
             return model, losses
 
-        levels = range(len(Config.D_MODEL))
         # off and no diagnostics: nothing of the term is computed; the cheap measurements are there
         _, a = run(None, False)
+        levels = range(len(a))
+        assert len(a) == 3
         for l in levels:
             assert "reg_isotropy_loss" not in a[l] and "metric_code_directions" not in a[l]
             assert float(t(a[l]["metric_children_per_unit"])) >= 1.0
