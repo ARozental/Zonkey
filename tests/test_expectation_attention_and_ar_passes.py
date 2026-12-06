@@ -1,4 +1,4 @@
-"""CPU checks for three settings, all off by default:
+"""CPU checks for four settings, all off by default:
 
 Config.PROBABILISTIC_ATTENTION "expectation": in the Compressor, the Decompressor and the Denoiser
 a soft existence enters the attention as the average over where the unit ends
@@ -6,12 +6,15 @@ a soft existence enters the attention as the average over where the unit ends
 
 Config.COMPRESSOR_CONV_LEFT_ONLY: the Compressor's convolution reads to the left only.
 
-Config.AR_SAMPLER_WEIGHT: the level below is the sampling head of the AR pass. In training it
-denoises the true child with the prediction as its self-condition; in generation its sampler
-starts from noise with the prediction as the self-condition of every step
-(generate(condition=...), ar_generate(feedback="sample")).
+Config.AR_DECODE_PASSES: the level below decodes a code predicted by the AR pass in several
+passes, each with its own trainable vector on the time token; a later pass reads the code of the
+pass before it in the code slot and as its self-condition (ZonkeyLayer.ar_decode_passes), the
+same in training and in ar_generate.
 
-Run: python tests/test_expectation_attention_and_sampler.py
+Config.AR_SNAP_TARGET: the level below is trained to read a predicted code as the unit it is
+closest to in the bank, on every slot, not as the true unit on right picks only.
+
+Run: python tests/test_expectation_attention_and_ar_passes.py
 """
 import os
 import sys
@@ -45,7 +48,7 @@ def _texts(seed=1):
     return torch.randint(3, 60, (Config.BATCH_SIZE, Config.MAX_DOC_LENGTHS[0]))
 
 
-def _config(cap=True, sampler=(0.0, 0.1, 0.1), rec=(0.0, 0.025, 0.025)):
+def _config(cap=True, passes=(1, 2, 2), snap=True, rec=(0.0, 0.25, 0.25)):
     base._stacked_config()
     Config.RATE_TERM = "price"
     Config.COMPRESSION_PENALTY = [0.5, 0.5, 0.4]
@@ -53,10 +56,10 @@ def _config(cap=True, sampler=(0.0, 0.1, 0.1), rec=(0.0, 0.025, 0.025)):
     Config.MAX_BOS_PROB = 0.99
     Config.AR_WEIGHT = [0.0, 0.1, 0.1]
     Config.AR_RECONSTRUCTION_WEIGHT = list(rec)
-    Config.AR_SAMPLER_WEIGHT = None if sampler is None else list(sampler)
+    Config.AR_DECODE_PASSES = None if passes is None else list(passes)
+    Config.AR_SNAP_TARGET = bool(snap)
     Config.AR_RANDOM_NEGATIVES = 16
     Config.AR_GUESS_WEIGHT = 0.0
-    Config.AR_SAMPLE_STEPS = 4
     Config.PROBABILISTIC_ATTENTION = "expectation" if cap else "bias"
     Config.COMPRESSOR_CONV_LEFT_ONLY = bool(cap)
 
@@ -310,8 +313,59 @@ def test_the_code_barely_moves_with_the_text_behind_its_unit():
         _restore(keep)
 
 
-def test_sampler_term_in_the_model():
-    from models.zonkey import Zonkey, aggregate_leveled_losses, aggregate_progress
+def _show_tokens(model):
+    """The time vectors of the AR passes start at zero: give them values so their use is visible."""
+    with torch.no_grad():
+        for layer in model.layers:
+            if layer.ar_time_token is not None:
+                layer.ar_time_token.normal_(0.0, 0.5)
+            for token in (layer.ar_extra_time_tokens or []):
+                token.normal_(0.0, 0.5)
+
+
+def test_decode_passes():
+    """Pass 1 is the decode every AR run used; pass 2 decodes the code of pass 1, self-conditioned
+    on it, with the second vector on the time token."""
+    from models.zonkey import Zonkey
+    keep = _keep()
+    try:
+        _config(cap=True)
+        torch.manual_seed(0)
+        model = Zonkey()
+        model.train()
+        low, mid, top = model.layers
+        assert low.ar_time_token is not None and mid.ar_time_token is not None and top.ar_time_token is None
+        assert len(low.ar_extra_time_tokens) == 1 and len(mid.ar_extra_time_tokens) == 1
+        assert top.ar_extra_time_tokens is None
+        _show_tokens(model)
+        for lower, upper in ((low, mid), (mid, top)):
+            torch.manual_seed(3)
+            codes = upper._reshape_as_lower_compressed(torch.randn(5, upper.d_model))
+            t0 = torch.zeros(5)
+            with torch.no_grad():
+                both = lower.ar_decode_passes(codes)
+                one = lower.ar_decode_passes(codes, 1)
+                assert len(both) == 2 and len(one) == 1
+                first, first_real = lower.compressed_to_denoised(codes, t0, self_cond=None, time_token=lower.ar_time_token)
+                assert torch.equal(one[0][0], first) and torch.equal(both[0][0], first) and torch.equal(both[0][1], first_real)
+                estimate = lower.compress(first, first_real)
+                second, second_real = lower.compressed_to_denoised(
+                    estimate, t0, self_cond=estimate, time_token=lower.ar_extra_time_tokens[0])
+                assert torch.allclose(both[1][0], second, atol=1e-6) and torch.allclose(both[1][1], second_real, atol=1e-6)
+                assert not torch.allclose(second, first, atol=1e-4)
+                assert torch.equal(lower.ar_decode_passes(codes)[1][0], both[1][0]), "no noise: a function of the code"
+            # the gradient runs through the code handed from pass to pass, or stops there
+            c = codes.clone().requires_grad_(True)
+            (g,) = torch.autograd.grad(lower.ar_decode_passes(c, through_estimate=True)[-1][0].sum(), c)
+            assert float(g.abs().sum()) > 0
+            (g,) = torch.autograd.grad(lower.ar_decode_passes(c, through_estimate=False)[-1][0].sum(), c, allow_unused=True)
+            assert g is None or float(g.abs().sum()) == 0
+    finally:
+        _restore(keep)
+
+
+def test_passes_in_the_model():
+    from models.zonkey import Zonkey, aggregate_leveled_losses
     keep = _keep()
     try:
         _config(cap=True)
@@ -320,50 +374,36 @@ def test_sampler_term_in_the_model():
         model.train()
         for layer in model.layers:
             layer.diagnostics_this_step = True
-        assert model.layers[0].ar_time_token is not None and model.layers[1].ar_time_token is not None
+        _show_tokens(model)
+        low, mid, top = model.layers
         _, losses = model.forward({"full_texts": _texts()})
         assert not any(k.startswith("ar_") for k in losses[0])
         for l in (1, 2):
-            for k in ("ar_loss", "ar_reconstruction_loss", "ar_sampler_loss", "metric_ar_sampler_unweighted"):
+            for k in ("ar_loss", "ar_reconstruction_loss", "ar_existence_loss", "metric_ar_right_pick"):
                 assert k in losses[l] and torch.isfinite(_t(losses[l][k])), (l, k)
-            assert "ar_sampler_unweighted" not in losses[l], "the unweighted loss must not be summed a second time"
-            assert float(_t(losses[l]["ar_sampler_loss"])) > 0
-            assert abs(float(_t(losses[l]["ar_sampler_loss"])) - 0.1 * float(_t(losses[l]["metric_ar_sampler_unweighted"]))) < 1e-5
-            assert 0.0 <= float(_t(losses[l]["metric_code_tail_dependence_deg"])) <= 180.0
-        for k in ("metric_ar_sampler_char_acc", "metric_ar_sampler_char_acc_noise", "metric_ar_sampler_char_acc_noise_plain"):
-            assert 0.0 <= float(_t(losses[1][k])) <= 1.0, k
-        for k in ("metric_ar_sampler_cos", "metric_ar_sampler_cos_noise", "metric_ar_sampler_cos_noise_plain"):
-            assert -1.0 <= float(_t(losses[2][k])) <= 1.0, k
-        assert 0.0 <= float(_t(losses[0]["metric_code_tail_dependence_deg"])) <= 180.0
+            assert not any("sampler" in k for k in losses[l])
+            assert float(_t(losses[l]["ar_reconstruction_loss"])) > 0
         for l in range(3):
+            assert 0.0 <= float(_t(losses[l]["metric_code_tail_dependence_deg"])) <= 180.0
             assert 0.0 <= float(_t(losses[l]["metric_bos_undecided_share"])) <= 1.0
+        # level 2 is decoded by level 1 (codes, not characters): the measures after the last pass
+        for k in ("metric_ar_child_cos", "metric_ar_child_cos_final", "metric_ar_snap_cos"):
+            assert -1.0 <= float(_t(losses[2][k])) <= 1.0, k
 
-        # what the sampler term of level 1 reaches: the level below's decoding module (through its
-        # self-condition projection and the AR token) and this level's AR pass (its denoiser)
-        low, top = model.layers[0], model.layers[1]
-        term = _t(losses[1]["ar_sampler_loss"])
+        # what level 1's term reaches
+        term = _t(losses[1]["ar_reconstruction_loss"]) + _t(losses[1]["ar_existence_loss"])
 
         def reached(params):
             g = torch.autograd.grad(term, params, allow_unused=True, retain_graph=True)
             return any(x is not None and float(x.abs().sum()) > 0 for x in g)
 
-        assert reached(list(low.denoiser.parameters())), "the level below learns to denoise given a prediction"
-        assert reached(list(low.self_cond_proj.parameters())), "the prediction enters as the self-condition"
-        assert reached([low.ar_time_token])
-        assert reached(list(top.denoiser.parameters())), "the AR pass learns from how its prediction is decoded"
-        assert reached(list(low.compressor.parameters())), "and so do the codes it reads: the Compressor below"
-        assert not reached(list(model.layers[2].denoiser.parameters()))
-
-        # on top of the level's mean, outside loss/progress
-        stripped = [{k: v for k, v in ld.items() if k != "ar_sampler_loss"} for ld in losses]
-        assert torch.allclose(aggregate_progress(losses)[0], aggregate_progress(stripped)[0])
-        total, levels = aggregate_leveled_losses(losses)
-        _, levels0 = aggregate_leveled_losses(stripped)
-        for l in (1, 2):
-            n = sum(1 for k, v in stripped[l].items()
-                    if not (k.startswith("metric_") or k == "avg_bos_prob" or k.startswith(("ar_", "layer_", "reg_")))
-                    and (torch.is_tensor(v) or hasattr(v, "tensor")))
-            assert torch.allclose(levels[l], levels0[l] + _t(losses[l]["ar_sampler_loss"]) / n, rtol=1e-5, atol=1e-6), l
+        assert reached(list(low.denoiser.parameters())), "the level below learns to decode predicted codes"
+        assert reached([low.ar_time_token]) and reached([low.ar_extra_time_tokens[0]]), "each pass has its own time vector"
+        assert reached(list(low.self_cond_proj.parameters())), "pass 2 is self-conditioned on the code of pass 1"
+        assert reached(list(mid.denoiser.parameters())), "the AR pass is trained through both passes"
+        assert reached(list(low.compressor.parameters())), "and so are the codes it reads"
+        assert not reached(list(top.denoiser.parameters()))
+        total, _ = aggregate_leveled_losses(losses)
         total.backward()
         assert torch.isfinite(total)
         assert not [n for n, p in model.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
@@ -371,42 +411,56 @@ def test_sampler_term_in_the_model():
         _restore(keep)
 
 
-def test_sampler_term_alone_and_off():
-    """AR_SAMPLER_WEIGHT without AR_RECONSTRUCTION_WEIGHT still builds the AR token and the term;
-    without either nothing of it exists."""
+def _level1_term(passes, snap, seed=0):
     from models.zonkey import Zonkey
+    _config(cap=False, passes=passes, snap=snap)
+    torch.manual_seed(seed)
+    model = Zonkey()
+    model.train()
+    _show_tokens(model)
+    _, losses = model.forward({"full_texts": _texts()})
+    term = _t(losses[1]["ar_reconstruction_loss"]) + _t(losses[1]["ar_existence_loss"])
+    grads = torch.autograd.grad(term, list(model.layers[0].denoiser.parameters()), allow_unused=True)
+    decoder_trained = any(x is not None and float(x.abs().sum()) > 0 for x in grads)
+    return model, float(term), float(_t(losses[1]["metric_ar_right_pick"])), decoder_trained
+
+
+def test_off_is_the_single_pass_and_the_right_pick_target():
+    """Without the two settings nothing is built and the term is the old one; with one pass asked
+    for explicitly it is the same number."""
     keep = _keep()
     try:
-        _config(cap=False, sampler=(0.0, 0.1, 0.0), rec=(0.0, 0.0, 0.0))
-        torch.manual_seed(0)
-        model = Zonkey()
-        model.train()
-        assert model.layers[0].ar_time_token is not None and model.layers[1].ar_time_token is None
-        _, losses = model.forward({"full_texts": _texts()})
-        assert "ar_sampler_loss" in losses[1] and "ar_reconstruction_loss" not in losses[1]
-        assert "ar_sampler_loss" not in losses[2]
+        model, plain, _, _ = _level1_term(None, False)
+        assert all(layer.ar_extra_time_tokens is None for layer in model.layers)
+        assert not any("ar_extra_time_tokens" in n for n, _ in model.named_parameters())
+        _, single, _, _ = _level1_term((1, 1, 1), False)
+        assert plain == single, (plain, single)
+        assert Config.AR_DECODE_PASSES == [1, 1, 1]
+    finally:
+        _restore(keep)
+    assert Config.AR_DECODE_PASSES is None and Config.AR_SNAP_TARGET is False
+    assert Config.PROBABILISTIC_ATTENTION == "bias" and Config.COMPRESSOR_CONV_LEFT_ONLY is False
 
-        _config(cap=False, sampler=None, rec=(0.0, 0.025, 0.025))
-        torch.manual_seed(0)
-        model = Zonkey()
-        model.train()
-        _, losses = model.forward({"full_texts": _texts()})
-        for l in (1, 2):
-            assert "ar_sampler_loss" not in losses[l] and not any(k.startswith("metric_ar_sampler") for k in losses[l])
-            assert "ar_reconstruction_loss" in losses[l]
+
+def test_snap_target_trains_the_level_below_on_every_slot():
+    """An untrained AR pass picks the right unit on next to no slot. With the true unit as the
+    target on right picks only, the level below then learns nothing from predicted codes; with
+    the nearest unit as the target it is trained on every slot."""
+    keep = _keep()
+    try:
+        _, old_term, right, old_trained = _level1_term((1, 1, 1), False)
+        _, new_term, right2, new_trained = _level1_term((1, 1, 1), True)
+        assert right == right2 and right < 0.5, right
+        assert new_trained
+        assert new_term > old_term, (new_term, old_term)
+        if right == 0.0:
+            assert not old_trained
+        return right, old_term, new_term
     finally:
         _restore(keep)
 
 
-def test_defaults_are_off():
-    keep = _keep()
-    try:
-        assert Config.PROBABILISTIC_ATTENTION == "bias" and Config.COMPRESSOR_CONV_LEFT_ONLY is False and Config.AR_SAMPLER_WEIGHT is None
-    finally:
-        _restore(keep)
-
-
-def test_conditioned_sampler_and_sampled_generation():
+def test_generation_runs_the_passes_of_training():
     import contextlib
     import io
     from models.zonkey import PlZonkey
@@ -428,53 +482,42 @@ def test_conditioned_sampler_and_sampled_generation():
         for layer in model.layers:
             layer._pending_clean_for_queue = None
             layer._pending_ids_for_queue = None
-        with torch.no_grad():
-            for layer in model.layers[:2]:
-                layer.ar_time_token.normal_(0.0, 0.5)        # zero at init: make its use visible
+        _show_tokens(model)
         for N in (1, 2):
             layer, lower = model.layers[N], model.layers[N - 1]
             D = Config.D_MODEL[N]
             kids = leveled[N - 1][0]
-            cond = layer._reshape_as_lower_compressed(layer.norm_tokens(kids[:2].unsqueeze(0))[0])
-            torch.manual_seed(5)
-            seq, mask, real = lower.generate(condition=cond, noise_level=1.0, num_diffusion_steps=4)
-            assert seq.shape[0] == 2 and real.shape[0] == 2 and torch.isfinite(seq).all()
-            torch.manual_seed(5)
-            same, _, _ = lower.generate(condition=cond, noise_level=1.0, num_diffusion_steps=4)
-            assert torch.allclose(seq, same, atol=1e-5), "the same noise and condition give the same sample"
-            torch.manual_seed(6)
-            noise2, _, _ = lower.generate(condition=cond, noise_level=1.0, num_diffusion_steps=4)
-            assert not torch.allclose(seq, noise2, atol=1e-4), "another noise draw gives another sample"
-            torch.manual_seed(5)
-            other, _, _ = lower.generate(condition=cond.roll(1, dims=0) * 1.0 + 0.5 * torch.randn_like(cond),
-                                         noise_level=1.0, num_diffusion_steps=4)
-            assert not torch.allclose(seq, other, atol=1e-5), "the condition must reach the sample"
-            torch.manual_seed(5)
-            plain, _, _ = lower.generate(batch_size=2, noise_level=1.0, num_diffusion_steps=4)
-            assert not torch.allclose(seq, plain, atol=1e-5)
-
-            torch.manual_seed(7)
-            a = layer.ar_generate(4, prompt=kids[:3], feedback="sample")
-            assert a.shape == (4, D) and torch.isfinite(a).all()
-            torch.manual_seed(8)
-            b = layer.ar_generate(4, prompt=kids[:3], feedback="sample")
-            assert not torch.allclose(a, b, atol=1e-4), "sampled children differ from draw to draw"
-            assert layer.ar_generate(3, prompt=None, feedback="sample", sample_steps=2).shape == (3, D)
-            # the deterministic modes are as they were
-            assert torch.equal(layer.ar_generate(3, prompt=kids[:3]), layer.ar_generate(3, prompt=kids[:3]))
+            two = layer.ar_generate(4, prompt=kids[:3])
+            assert two.shape == (4, D) and torch.isfinite(two).all()
+            assert torch.equal(two, layer.ar_generate(4, prompt=kids[:3])), "deterministic given the prompt"
+            # the first new child is the code of the last training pass's decode of the prediction
+            with torch.no_grad():
+                ctx = layer.norm_tokens(kids[:3].reshape(1, -1, D).float())
+                x = torch.cat([layer._mlm_denoiser_prefix(1, ctx.dtype), ctx], dim=1)
+                pred = layer.norm_tokens(layer.denoiser(x, torch.ones(1, x.shape[1]), causal=True)[:, -1:, :])
+                seq, real = lower.ar_decode_passes(layer._reshape_as_lower_compressed(pred.reshape(1, D)), 2)[-1]
+                want = layer.norm_tokens(lower.compress(seq, real).reshape(1, 1, D))[0, 0]
+            assert torch.allclose(two[0], want, atol=1e-5)
+            passes = Config.AR_DECODE_PASSES
+            Config.AR_DECODE_PASSES = [1, 1, 1]
+            one = layer.ar_generate(4, prompt=kids[:3])
+            Config.AR_DECODE_PASSES = passes
+            assert not torch.allclose(one, two, atol=1e-4), "the second pass changes what is handed on"
+            assert layer.ar_generate(3, prompt=None).shape == (3, D)
+            assert layer.ar_generate(3, prompt=kids[:3], feedback="raw").shape == (3, D)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             pl._print_samples(batch, 5)
         text = out.getvalue()
         for N in (1, 2):
-            assert f"AR level {N}: a SAMPLED continuation of the prompt" in text, text[-1500:]
-            assert f"AR level {N}: SAMPLED from the start of a document" in text
+            assert f"AR level {N}: the AR continuation of the prompt" in text, text[-1500:]
         assert "the sample print failed" not in text, text[-3000:]
+        assert "SAMPLED" not in text
     finally:
         _restore(keep)
 
 
-def test_trainer_steps_with_both_switches():
+def test_trainer_steps_with_everything_on():
     from models.zonkey import PlZonkey, aggregate_leveled_losses
     keep = _keep()
     try:
@@ -489,12 +532,15 @@ def test_trainer_steps_with_both_switches():
         opt = pl.configure_optimizers()["optimizer"]
         model = pl.model
         model.train()
+        in_opt = {id(p) for g in opt.param_groups for p in g["params"]}
+        tokens = [t for layer in model.layers[:2] for t in [layer.ar_time_token, *layer.ar_extra_time_tokens]]
+        assert len(tokens) == 4 and all(id(t) in in_opt for t in tokens)
         seen = []
         for step in range(4):
             _, losses = model.forward({"full_texts": _texts(20 + step)})
             total, _ = aggregate_leveled_losses(losses)
             assert torch.isfinite(total)
-            seen.append(float(_t(losses[1]["ar_sampler_loss"])))
+            seen.append(float(_t(losses[1]["ar_reconstruction_loss"])))
             total.backward()
             assert not [n for n, p in model.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
             opt.step()
@@ -502,6 +548,7 @@ def test_trainer_steps_with_both_switches():
             for layer in model.layers:
                 layer.push_clean_to_queue()
         assert all(torch.isfinite(p).all() for p in model.parameters())
+        assert all(float(t.abs().sum()) > 0 for t in tokens), "every pass's time vector has left zero"
         return seen
     finally:
         _restore(keep)
@@ -516,11 +563,14 @@ if __name__ == "__main__":
     test_the_attention_layer_uses_it_only_when_told()
     test_left_only_convolution()
     shares = test_the_code_barely_moves_with_the_text_behind_its_unit()
-    test_defaults_are_off()
-    test_sampler_term_in_the_model()
-    test_sampler_term_alone_and_off()
-    test_conditioned_sampler_and_sampled_generation()
-    seen = test_trainer_steps_with_both_switches()
+    test_decode_passes()
+    test_passes_in_the_model()
+    test_off_is_the_single_pass_and_the_right_pick_target()
+    right, old_term, new_term = test_snap_target_trains_the_level_below_on_every_slot()
+    test_generation_runs_the_passes_of_training()
+    seen = test_trainer_steps_with_everything_on()
     print("ok (share of a code's sensitivity that comes from behind its unit, levels 0-2: bias rule %s, expectation rule %s; "
-          "sampler loss over four trainer steps %s)"
-          % ([round(x, 3) for x in shares[False]], [round(x, 4) for x in shares[True]], [round(x, 3) for x in seen]))
+          "untrained right picks %.2f: level-1 term %.3f with the true unit on right picks, %.3f with the nearest unit; "
+          "the term over four trainer steps %s)"
+          % ([round(x, 3) for x in shares[False]], [round(x, 4) for x in shares[True]], right, old_term, new_term,
+             [round(x, 3) for x in seen]))

@@ -350,26 +350,29 @@ class Config:
     # prediction gives the true child, the term that teaches the level below is taken only
     # where the prediction's nearest real code is the true child.
     AR_RECONSTRUCTION_WEIGHT = [0.0, 0.0, 0.0]
-    # The level below as the sampling head of the AR pass (per level, None/0 = off; needs
-    # AR_WEIGHT). A parallel decoder cannot turn one predicted vector into text when the next
-    # unit is uncertain: the prediction then lies between the possible units. So the next unit is
-    # SAMPLED, by the sampler the level below already has: its denoiser starts from noise and
-    # reads the prediction as the self-condition of every step (ZonkeyLayer.generate(condition=),
-    # ar_generate(feedback="sample")). This term trains exactly that input: for a sample of the
-    # predictions (INTERFACE_CONSISTENCY_SAMPLES) the level below denoises the TRUE child code at
-    # a noise level of its own schedule (pure noise included) with the prediction as its
-    # self-condition and the AR token on the time embedding, scored on the true child's content
-    # and existence. The gradient reaches both sides in one pass: the decoder learns to use a
-    # prediction, and the AR pass (and through the codes it reads, the Compressor below) learns
-    # to predict what makes the true child easy to denoise.
-    # level_k/ar_sampler_loss (outside loss/progress); metric_ar_sampler_char_acc[_noise[_plain]]
-    # at level 1 and metric_ar_sampler_cos[_noise[_plain]] above: how much of the child the
-    # conditioned denoise gets right, on mostly-noise states, and the same states without the
-    # prediction.
-    AR_SAMPLER_WEIGHT = None
-    # Sampler steps per generated child in ar_generate(feedback="sample") (None = the level
-    # below's SAMPLE_STEPS).
-    AR_SAMPLE_STEPS = 32
+    # How many passes the level below takes to decode a code predicted by this level's AR pass
+    # (per level; None/1 = one, as every run so far; needs AR_RECONSTRUCTION_WEIGHT). Pass 1 as
+    # before: the predicted code in the code slot, the empty self-condition, a trainable vector
+    # on the time token. Every further pass reads the code of the pass before it (the compress
+    # of its decode) in the code slot and as its self-condition, with its own trainable vector on
+    # the time token. No noise and no schedule: the result is a function of the predicted code,
+    # the same in training and in ar_generate. Every pass is scored like the single one; the
+    # gradient into this level runs through all passes and the compress between them, with the
+    # level below frozen (ZonkeyLayer.ar_decode_passes, calculate_interface_consistency_loss).
+    # Logged after the last pass: metric_ar_child_char_acc_final / _word_acc_final (level 1),
+    # metric_ar_child_cos_final (above).
+    AR_DECODE_PASSES = None
+    # What the level below is trained to read a predicted code as. False (every run so far): the
+    # true child, and only on slots where the predicted code is closest to a bank code of the
+    # true content ("right pick"); a code that lies between units is never trained on. True: the
+    # child the predicted code is CLOSEST to in the bank, on every slot (on a right pick that is
+    # the true child's own code, as before). The level below learns to take an in-between code
+    # to the nearest real unit, in every pass; choosing the unit stays the AR pass's job (the AR
+    # loss, and the parent term through the frozen level below). The bank is the AR loss's own,
+    # used in training only. metric_ar_snap_word_acc[_wrong_pick] (level 1) and
+    # metric_ar_snap_cos[_wrong_pick] (above): did the last pass land on the unit the code
+    # pointed at, on all slots and on those where that unit is not the true one.
+    AR_SNAP_TARGET = False
     # The AR terms stay off for the first AR_RAMP_START steps of the schedule and then come in
     # linearly over AR_RAMP_STEPS (0 and 0: full from the first step). Before the level below can
     # encode, the AR pass predicts codes that are about to change, and that only slows the upper

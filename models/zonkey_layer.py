@@ -226,14 +226,19 @@ class ZonkeyLayer(nn.Module):
         if self.ar_weight > 0:
             denoiser_len = max(denoiser_len, int(Config.MAX_DOC_LENGTHS[level]))
         # "This code was predicted by the AR pass of the level above": stands in the time slot
-        # when this level decodes such a code (AR_RECONSTRUCTION_WEIGHT of the level above) or
-        # denoises with such a prediction as its self-condition (AR_SAMPLER_WEIGHT).
+        # when this level decodes such a code (AR_RECONSTRUCTION_WEIGHT of the level above).
         # Built only then, so every other configuration keeps its parameter list.
         upper_ar = (level + 1 < Config.AGENT_LEVELS
                     and float(_level_value("AR_WEIGHT", level + 1, 0.0) or 0.0) > 0
-                    and (float(_level_value("AR_RECONSTRUCTION_WEIGHT", level + 1, 0.0) or 0.0) > 0
-                         or float(_level_value("AR_SAMPLER_WEIGHT", level + 1, 0.0) or 0.0) > 0))
+                    and float(_level_value("AR_RECONSTRUCTION_WEIGHT", level + 1, 0.0) or 0.0) > 0)
         self.ar_time_token = nn.Parameter(torch.zeros(d_model), requires_grad=True) if upper_ar else None
+        # AR_DECODE_PASSES of the level above (> 1): one more such vector for every further pass
+        # (ar_decode_passes). They start at zero: a later pass starts as the ordinary decode at
+        # t=0 of the code of the pass before it, self-conditioned on that code.
+        upper_passes = max(1, int(_level_value("AR_DECODE_PASSES", level + 1, 1) or 1)) if upper_ar else 1
+        self.ar_extra_time_tokens = (nn.ParameterList([nn.Parameter(torch.zeros(d_model), requires_grad=True)
+                                                       for _ in range(upper_passes - 1)])
+                                     if upper_passes > 1 else None)
         self.denoiser = TransformerEncoder(
             d_model = Config.D_MODEL[level],
             n_heads = Config.NUM_HEADS[level],
@@ -500,6 +505,34 @@ class ZonkeyLayer(nn.Module):
         the geodesic (noise_level=0 -> x, noise_level=1 -> noise). Stays on the sphere."""
         return self.flow_interpolate(x, noise_level)[0]
     
+    def ar_decode_passes(self, code: torch.Tensor, passes: Optional[int] = None, through_estimate: bool = True):
+        """Decode a code predicted by the level above's AR pass, as training and ar_generate both
+        do it. Pass 1: the predicted code in the code slot, the empty self-condition, ar_time_token
+        on the time embedding at t=0 (the one pass every AR run so far used). Each further pass
+        (AR_DECODE_PASSES of the level above): the code of the pass before it, i.e. the compress
+        of its decode, in the code slot AND as the self-condition, with that pass's own vector on
+        the time embedding. No noise: the result is a function of the predicted code.
+
+        Returns [(sequence, existence)] per pass. through_estimate False: the code handed from a
+        pass to the next carries no gradient (each pass is trained on its own input, as the DDMM
+        pass is trained on its no-grad estimate)."""
+        tokens = [self.ar_time_token] + (list(self.ar_extra_time_tokens) if self.ar_extra_time_tokens is not None else [])
+        if passes is not None:
+            tokens = tokens[:max(1, int(passes))]
+        t0 = torch.zeros(code.shape[0], device=code.device, dtype=code.dtype)
+        outs, x, sc = [], code, None
+        for i, token in enumerate(tokens):
+            sequence, real = self.compressed_to_denoised(x, t0, self_cond=sc, time_token=token)
+            outs.append((sequence, real))
+            if i + 1 < len(tokens):
+                if through_estimate:
+                    x = self.compress(sequence, real)
+                else:
+                    with torch.no_grad():
+                        x = self.compress(sequence, real)
+                sc = x
+        return outs
+
     def _set_existence_rule(self):
         """Config.PROBABILISTIC_ATTENTION on this level's three stacks that attend with a soft
         existence: the Compressor (the Splitter's existence over a window), the Decompressor and
@@ -1534,6 +1567,7 @@ class ZonkeyLayer(nn.Module):
             else:
                 p = torch.ones(num_samples, device=predicted.device)
                 right_pick = torch.ones(num_samples, device=predicted.device)
+                nearest = None
             for suffix, m in groups:
                 if bool(m.any()):
                     metrics["metric_interface_p" + suffix] = p[m].mean().detach()
@@ -1542,75 +1576,75 @@ class ZonkeyLayer(nn.Module):
         ar_token = lower.ar_time_token if from_ar else None
         with torch.no_grad():
             teacher_sequence, teacher_real = lower.compressed_to_denoised(target, t0, self_cond=None)
-        # Parent term (C4a, C4b): the child is frozen, so this gradient reaches only this level.
-        with _frozen_parameters(lower):
-            student_sequence, student_real = lower.compressed_to_denoised(predicted, t0, self_cond=None, time_token=ar_token)
-        # Child term: the child learns to read this level's actual near-misses as the true
-        # child, but only on slots where this level picked the right content, so it is never
-        # taught to read one text's code as another text. This level is detached here. At 185k
-        # 97% of the children L0 misread were such near-misses (the parent's prediction was
-        # closest to the right code, ~1.5 deg away), and L0 was far more fragile along these
-        # directions than along random ones (word acc 0.65 vs 0.98 at 1 deg).
-        child_sequence, child_real = lower.compressed_to_denoised(predicted.detach(), t0, self_cond=None, time_token=ar_token)
+        if from_ar and ar_token is not None:
+            # AR_DECODE_PASSES: the level below decodes the predicted code in that many passes
+            # (lower.ar_decode_passes), every pass scored like the single one.
+            n_pass = max(1, int(self._level_setting("AR_DECODE_PASSES", 1) or 1))
+            # Parent term (C4a, C4b): the child is frozen, so this gradient reaches only this
+            # level, through every pass and the compress between them.
+            with _frozen_parameters(lower):
+                student_passes = lower.ar_decode_passes(predicted, n_pass, through_estimate=True)
+            child_passes = lower.ar_decode_passes(predicted.detach(), n_pass, through_estimate=False)
+        else:
+            # Parent term (C4a, C4b): the child is frozen, so this gradient reaches only this level.
+            with _frozen_parameters(lower):
+                student_passes = [lower.compressed_to_denoised(predicted, t0, self_cond=None, time_token=ar_token)]
+            # Child term: the child learns to read this level's actual near-misses as the true
+            # child, but only on slots where this level picked the right content, so it is never
+            # taught to read one text's code as another text. This level is detached here. At 185k
+            # 97% of the children L0 misread were such near-misses (the parent's prediction was
+            # closest to the right code, ~1.5 deg away), and L0 was far more fragile along these
+            # directions than along random ones (word acc 0.65 vs 0.98 at 1 deg).
+            child_passes = [lower.compressed_to_denoised(predicted.detach(), t0, self_cond=None, time_token=ar_token)]
+        n_pass = len(student_passes)
+        student_sequence, student_real = student_passes[0]
 
-        # Sampler term (Config.AR_SAMPLER_WEIGHT, from_ar only): the level below as the sampling
-        # head of this level's AR pass. Its denoiser reads the TRUE child code at a noise level of
-        # its own schedule (the FM pass's distribution, pure noise included) with the prediction
-        # as its self-condition, and is scored on the true child like any decode. One pass with
-        # the gradient on both sides: the level below learns to denoise given a prediction (what
-        # its sampler does at generation, started from noise: generate(condition=...)), and this
-        # level learns to predict what makes the true child easy to denoise. Every sampled slot
-        # counts, right pick or not: the prediction sits in the self-condition slot as a hint and
-        # the code slot holds the true child, so no text's code is read as another's.
-        sampler_sequence = sampler_real = sampler_u = plain_sequence = sampler_loss = None
-        if from_ar and ar_token is not None and float(self._level_setting("AR_SAMPLER_WEIGHT", 0.0) or 0.0) > 0:
+        # What the child is trained to read a predicted code as, and on which slots.
+        # Default: the true child, on right picks only (see the child term above).
+        # AR_SNAP_TARGET (from_ar): the child the predicted code is CLOSEST to in the bank, on
+        # every slot: on a right pick that is the true child's own code (the same target as
+        # before), otherwise the nearest bank code, decoded by the same teacher. The child learns
+        # to take a code that lies between units to the nearest one (a unit that exists), and
+        # still never reads a code as a text it does not point at. Which unit is nearest is this
+        # level's business: the AR loss and the parent term train that.
+        snap = bool(from_ar and getattr(Config, "AR_SNAP_TARGET", False) and nearest is not None)
+        child_teacher_sequence, child_teacher_real, child_weight = teacher_sequence, teacher_real, right_pick
+        if snap:
             with torch.no_grad():
-                sampler_u = torch.rand(num_samples, device=predicted.device, dtype=predicted.dtype) ** Config.T_FM_EXPONENT
-                sampler_t = lower.u_to_t(sampler_u)
-                noisy_target = lower.add_noise(target, sampler_t)
-                if self.diagnostics_this_step:
-                    # The same noisy states decoded without the prediction: what the hint adds.
-                    plain_sequence, _ = lower.compressed_to_denoised(noisy_target, sampler_t, self_cond=None)
-            sampler_sequence, sampler_real = lower.compressed_to_denoised(
-                noisy_target, sampler_t, self_cond=predicted, time_token=ar_token)
+                picked = self._reshape_as_lower_compressed(bank["codes"][nearest].to(target.dtype))
+                picked = torch.where(right_pick.bool().view(-1, 1, 1), target, picked)
+                child_teacher_sequence, child_teacher_real = lower.compressed_to_denoised(picked, t0, self_cond=None)
+                child_weight = torch.ones_like(right_pick)
 
         # Content weight: the teacher's existence on the positions generation keeps.
         keep = (teacher_real > 0.1).to(teacher_real.dtype)
         content_weight = teacher_real * keep
+        child_keep = (child_teacher_real > 0.1).to(child_teacher_real.dtype)
+        child_content_weight = child_teacher_real * child_keep
+        final_sequence, final_real = child_passes[-1][0].detach(), child_passes[-1][1].detach()
         if lower.level == 0:
             table = F.normalize(lower.previous_layer.weight.detach(), p=2, dim=-1)
             teacher_cos = F.normalize(teacher_sequence, p=2, dim=-1) @ table.t()
             teacher_ids = teacher_cos.argmax(-1)
-            sequence_loss, _ = calculate_token_loss(
-                teacher_ids, student_sequence, content_weight, lower.previous_layer, detach_table=True,
-                sample_weight=p)
-            child_loss, _ = calculate_token_loss(
-                teacher_ids, child_sequence, content_weight, lower.previous_layer, detach_table=True,
-                sample_weight=right_pick)
-            sequence_loss = sequence_loss + child_loss
-            if sampler_sequence is not None:
-                sampler_loss, _ = calculate_token_loss(
-                    teacher_ids, sampler_sequence, content_weight, lower.previous_layer, detach_table=True)
+            child_teacher_cos = teacher_cos if not snap else F.normalize(child_teacher_sequence, p=2, dim=-1) @ table.t()
+            child_teacher_ids = child_teacher_cos.argmax(-1)
+            sequence_loss = None
+            for (student_i, _), (child_i, _) in zip(student_passes, child_passes):
+                parent_loss, _ = calculate_token_loss(
+                    teacher_ids, student_i, content_weight, lower.previous_layer, detach_table=True,
+                    sample_weight=p)
+                child_loss, _ = calculate_token_loss(
+                    child_teacher_ids, child_i, child_content_weight, lower.previous_layer, detach_table=True,
+                    sample_weight=child_weight)
+                sequence_loss = parent_loss + child_loss if sequence_loss is None else sequence_loss + parent_loss + child_loss
+            sequence_loss = sequence_loss / n_pass
             with torch.no_grad():
-                if sampler_sequence is not None:
-                    # Characters the conditioned denoise gets right, over all sampled noise levels
-                    # and on the states that are mostly noise (schedule position >= 0.75), where
-                    # the text can only come from the prediction; "_plain" is the same states
-                    # decoded without the prediction.
-                    kept_s = keep.bool()
-                    noisy_rows = (sampler_u >= 0.75)[:, None] & kept_s
-                    s_hit = (F.normalize(sampler_sequence.detach(), p=2, dim=-1) @ table.t()).argmax(-1) == teacher_ids
-                    metrics["metric_ar_sampler_char_acc"] = ((s_hit & kept_s).sum() / kept_s.sum().clamp_min(1)).float().detach()
-                    if bool(noisy_rows.any()):
-                        metrics["metric_ar_sampler_char_acc_noise"] = ((s_hit & noisy_rows).sum() / noisy_rows.sum()).float().detach()
-                        if plain_sequence is not None:
-                            p_hit = (F.normalize(plain_sequence, p=2, dim=-1) @ table.t()).argmax(-1) == teacher_ids
-                            metrics["metric_ar_sampler_char_acc_noise_plain"] = ((p_hit & noisy_rows).sum() / noisy_rows.sum()).float().detach()
-                progress_sequence = (
-                    calculate_token_loss(teacher_ids, student_sequence.detach(), content_weight,
+                progress_sequence = sum(
+                    calculate_token_loss(teacher_ids, student_i.detach(), content_weight,
                                          lower.previous_layer, detach_table=True)[0]
-                    + calculate_token_loss(teacher_ids, child_sequence.detach(), content_weight,
-                                           lower.previous_layer, detach_table=True)[0])
+                    + calculate_token_loss(child_teacher_ids, child_i.detach(), child_content_weight,
+                                           lower.previous_layer, detach_table=True)[0]
+                    for (student_i, _), (child_i, _) in zip(student_passes, child_passes)) / n_pass
                 # Measured only where the teacher decode is confident (char prob >= 0.5 under
                 # the loss's 2*atanh(cos) logits): while level 0 still decodes every code to
                 # the same characters, student and teacher would agree trivially.
@@ -1650,56 +1684,88 @@ class ZonkeyLayer(nn.Module):
                         ok_m = ok_t & m
                         if bool(ok_m.any()):
                             metrics["metric_child_tail_char_acc_" + name + suffix] = ((hit_t & ok_m).sum() / ok_m.sum()).float().detach()
+                if n_pass > 1 or snap:
+                    # The last pass, what ar_generate hands on: against the true child (as the
+                    # first pass above), and against the child the predicted code was closest to
+                    # ("snap": did the decode land on the unit the code pointed at; "_wrong_pick":
+                    # on the slots where that unit is not the true one).
+                    final_ids = (F.normalize(final_sequence, p=2, dim=-1) @ table.t()).argmax(-1)
+                    final_stop = final_real > 0.1
+                    if n_pass > 1:
+                        if bool(kept.any()):
+                            metrics["metric_child_char_acc_final"] = (((final_ids == teacher_ids) & kept).sum() / kept.sum()).float().detach()
+                        final_ok = ((final_ids == teacher_ids) | ~kept).all(-1) & (final_stop == keep.bool()).all(-1)
+                        if bool(words.any()):
+                            metrics["metric_child_word_acc_final"] = final_ok[words].float().mean().detach()
+                    if snap:
+                        pick_prob = torch.softmax(2 * torch.atanh(child_teacher_cos.clamp(-1 + 1e-6, 1 - 1e-6)), -1).amax(-1)
+                        pick_kept = child_keep.bool() & (pick_prob >= 0.5)
+                        pick_words = pick_kept.any(-1) & (pick_kept == child_keep.bool()).all(-1)
+                        snapped = ((final_ids == child_teacher_ids) | ~pick_kept).all(-1) & (final_stop == child_keep.bool()).all(-1)
+                        for name, rows in (("", pick_words), ("_wrong_pick", pick_words & (right_pick < 0.5))):
+                            if bool(rows.any()):
+                                metrics["metric_ar_snap_word_acc" + name] = snapped[rows].float().mean().detach()
         else:
             # The lower level's decodes compared per grandchild (k tokens each when lower.k > 1).
+            student_list = [(seq_i, real_i) for seq_i, real_i in student_passes]
+            child_list = [(seq_i, real_i) for seq_i, real_i in child_passes]
             if lower.k > 1:
-                student_sequence, child_sequence = lower.as_children(student_sequence), lower.as_children(child_sequence)
+                student_list = [(lower.as_children(seq_i), real_i[:, ::lower.k]) for seq_i, real_i in student_list]
+                child_list = [(lower.as_children(seq_i), real_i[:, ::lower.k]) for seq_i, real_i in child_list]
                 teacher_sequence = lower.as_children(teacher_sequence)
                 content_weight = content_weight[:, ::lower.k]
-                teacher_real, student_real, child_real = teacher_real[:, ::lower.k], student_real[:, ::lower.k], child_real[:, ::lower.k]
-                if sampler_sequence is not None:
-                    sampler_sequence, sampler_real = lower.as_children(sampler_sequence), sampler_real[:, ::lower.k]
-                    if plain_sequence is not None:
-                        plain_sequence = lower.as_children(plain_sequence)
-            sequence_loss = (self._interface_vocab_ce(lower, student_sequence, teacher_sequence, content_weight, p)
-                             + self._interface_vocab_ce(lower, child_sequence, teacher_sequence, content_weight, right_pick))
-            if sampler_sequence is not None:
-                sampler_loss = self._interface_vocab_ce(lower, sampler_sequence, teacher_sequence, content_weight, torch.ones_like(p))
+                teacher_real = teacher_real[:, ::lower.k]
+                if snap:
+                    child_teacher_sequence = lower.as_children(child_teacher_sequence)
+                    child_content_weight = child_content_weight[:, ::lower.k]
+                    child_teacher_real = child_teacher_real[:, ::lower.k]
+                else:
+                    child_teacher_sequence, child_content_weight, child_teacher_real = teacher_sequence, content_weight, teacher_real
+                final_sequence, final_real = lower.as_children(final_sequence), final_real[:, ::lower.k]
+            student_passes, child_passes = student_list, child_list
+            student_sequence, student_real = student_passes[0]
+            sequence_loss = sum(
+                self._interface_vocab_ce(lower, student_i, teacher_sequence, content_weight, p)
+                + self._interface_vocab_ce(lower, child_i, child_teacher_sequence, child_content_weight, child_weight)
+                for (student_i, _), (child_i, _) in zip(student_passes, child_passes)) / n_pass
             with torch.no_grad():
-                if sampler_sequence is not None:
-                    noisy_w = content_weight * (sampler_u >= 0.75)[:, None].to(content_weight.dtype)
-                    s_cos = F.cosine_similarity(sampler_sequence.detach(), teacher_sequence, dim=-1)
-                    metrics["metric_ar_sampler_cos"] = ((s_cos * content_weight).sum() / content_weight.sum().clamp_min(Config.EPS)).detach()
-                    if bool((noisy_w > 0).any()):
-                        metrics["metric_ar_sampler_cos_noise"] = ((s_cos * noisy_w).sum() / noisy_w.sum().clamp_min(Config.EPS)).detach()
-                        if plain_sequence is not None:
-                            p_cos = F.cosine_similarity(plain_sequence, teacher_sequence, dim=-1)
-                            metrics["metric_ar_sampler_cos_noise_plain"] = ((p_cos * noisy_w).sum() / noisy_w.sum().clamp_min(Config.EPS)).detach()
                 ones = torch.ones_like(p)
-                progress_sequence = (
-                    self._interface_vocab_ce(lower, student_sequence.detach(), teacher_sequence, content_weight, ones)
-                    + self._interface_vocab_ce(lower, child_sequence.detach(), teacher_sequence, content_weight, ones))
+                progress_sequence = sum(
+                    self._interface_vocab_ce(lower, student_i.detach(), teacher_sequence, content_weight, ones)
+                    + self._interface_vocab_ce(lower, child_i.detach(), child_teacher_sequence, child_content_weight, ones)
+                    for (student_i, _), (child_i, _) in zip(student_passes, child_passes)) / n_pass
                 cos = F.cosine_similarity(student_sequence.detach(), teacher_sequence, dim=-1)
                 for suffix, m in groups:
                     w_m = content_weight * m[:, None].to(content_weight.dtype)
                     if bool(m.any()):
                         metrics["metric_child_cos" + suffix] = ((cos * w_m).sum() / w_m.sum().clamp_min(Config.EPS)).detach()
+                if n_pass > 1:
+                    final_cos = F.cosine_similarity(final_sequence, teacher_sequence, dim=-1)
+                    metrics["metric_child_cos_final"] = ((final_cos * content_weight).sum() / content_weight.sum().clamp_min(Config.EPS)).detach()
+                if snap:
+                    # The last pass against the decode of the child the predicted code was closest to.
+                    snap_cos = F.cosine_similarity(final_sequence, child_teacher_sequence, dim=-1)
+                    metrics["metric_ar_snap_cos"] = ((snap_cos * child_content_weight).sum() / child_content_weight.sum().clamp_min(Config.EPS)).detach()
+                    wrong_w = child_content_weight * (right_pick < 0.5)[:, None].to(child_content_weight.dtype)
+                    if bool((wrong_w > 0).any()):
+                        metrics["metric_ar_snap_cos_wrong_pick"] = ((snap_cos * wrong_w).sum() / wrong_w.sum().clamp_min(Config.EPS)).detach()
 
-        teacher_prob = teacher_real.clamp(Config.EPS, 1.0 - Config.EPS)
-
-        def existence_kl(real):
+        def existence_kl(real, toward):
             prob = real.clamp(Config.EPS, 1.0 - Config.EPS)
-            kl = bce(prob, teacher_prob, reduction="none") - bce(teacher_prob, teacher_prob, reduction="none")
+            toward = toward.clamp(Config.EPS, 1.0 - Config.EPS)
+            kl = bce(prob, toward, reduction="none") - bce(toward, toward, reduction="none")
             return kl[:, 1:].mean(-1)
 
-        existence_loss = (existence_kl(student_real) * p).mean() + (existence_kl(child_real) * right_pick).mean()
-        if sampler_loss is not None:
-            # With its gradient: calculate_ar_losses takes it out of the metrics (unweighted).
-            metrics["ar_sampler_loss"] = sampler_loss + existence_kl(sampler_real).mean()
+        existence_loss = sum(
+            (existence_kl(student_real_i, teacher_real) * p).mean()
+            + (existence_kl(child_real_i, child_teacher_real) * child_weight).mean()
+            for (_, student_real_i), (_, child_real_i) in zip(student_passes, child_passes)) / n_pass
         with torch.no_grad():
             metrics["progress_interface_sequence_loss"] = progress_sequence.detach()
-            metrics["progress_interface_existence_loss"] = (
-                existence_kl(student_real.detach()).mean() + existence_kl(child_real.detach()).mean()).detach()
+            metrics["progress_interface_existence_loss"] = (sum(
+                existence_kl(student_real_i.detach(), teacher_real).mean()
+                + existence_kl(child_real_i.detach(), child_teacher_real).mean()
+                for (_, student_real_i), (_, child_real_i) in zip(student_passes, child_passes)) / n_pass).detach()
         return sequence_loss, existence_loss, metrics
 
     @staticmethod
@@ -1891,10 +1957,8 @@ class ZonkeyLayer(nn.Module):
             metrics["metric_ar_copy"] = ((prev_cos > pos.reshape(docs, T)).to(ce.dtype) * hp).sum() / hp.sum().clamp_min(1)
 
         rec_sequence, rec_existence = zero, zero
-        sampler_loss = None
         lower = self.previous_layer
-        if ((float(self._level_setting("AR_RECONSTRUCTION_WEIGHT", 0.0) or 0.0) > 0
-             or float(self._level_setting("AR_SAMPLER_WEIGHT", 0.0) or 0.0) > 0)
+        if (float(self._level_setting("AR_RECONSTRUCTION_WEIGHT", 0.0) or 0.0) > 0
                 and getattr(lower, "ar_time_token", None) is not None):
             rec_sequence, rec_existence, rec_metrics = self.calculate_interface_consistency_loss(
                 pred, children, valid.reshape(docs, T).to(pred.dtype),
@@ -1905,24 +1969,23 @@ class ZonkeyLayer(nn.Module):
                        "metric_child_tail_char_acc_1": "metric_ar_tail_char_acc_1",
                        "metric_child_tail_char_acc_3": "metric_ar_tail_char_acc_3",
                        "metric_child_cos": "metric_ar_child_cos",
+                       # AR_DECODE_PASSES > 1: the same measures after the last pass
+                       "metric_child_char_acc_final": "metric_ar_child_char_acc_final",
+                       "metric_child_word_acc_final": "metric_ar_child_word_acc_final",
+                       "metric_child_cos_final": "metric_ar_child_cos_final",
                        "progress_interface_sequence_loss": "metric_ar_reconstruction_unweighted"}
             for old, new in renamed.items():
                 if old in rec_metrics:
                     metrics[new] = rec_metrics[old]
-            # Sampler term (AR_SAMPLER_WEIGHT): its loss comes back among the metrics, with its gradient.
-            sampler_loss = rec_metrics.pop("ar_sampler_loss", None)
+            # AR_SNAP_TARGET: did the last pass land on the unit the predicted code pointed at.
             for key, value in rec_metrics.items():
-                if key.startswith("metric_ar_sampler_"):
+                if key.startswith("metric_ar_snap_"):
                     metrics[key] = value
         # The ramp (Config.AR_SCALE, set by the trainer) is applied here, outside the compiled
         # graph: a value that changes every step must not become a guard of a compiled frame.
         scale = float(getattr(Config, "AR_SCALE", 1.0))
         metrics["metric_ar_loss_unweighted"] = ar_loss.detach()
         metrics["metric_ar_scale"] = ar_loss.detach().new_tensor(scale)
-        if sampler_loss is not None:
-            metrics["metric_ar_sampler_unweighted"] = sampler_loss.detach()
-            # Not a metric: training_forward takes it out and weights it (losses["ar_sampler_loss"]).
-            metrics["ar_sampler_unweighted"] = sampler_loss * scale
         return ar_loss * scale, rec_sequence * scale, rec_existence * scale, metrics
 
     def calculate_mlm_loss(
@@ -2587,11 +2650,6 @@ class ZonkeyLayer(nn.Module):
             if ar_rec_weight > 0:
                 losses["ar_reconstruction_loss"] = ar_rec_sequence * ar_rec_weight
                 losses["ar_existence_loss"] = ar_rec_existence * ar_rec_weight
-            ar_sampler = ar_metrics.pop("ar_sampler_unweighted", None)
-            if ar_sampler is not None:
-                # Config.AR_SAMPLER_WEIGHT: the level below denoises the true child with this
-                # level's prediction as its self-condition (calculate_interface_consistency_loss).
-                losses["ar_sampler_loss"] = ar_sampler * float(self._level_setting("AR_SAMPLER_WEIGHT", 0.0) or 0.0)
             losses.update(ar_metrics)
 
         # loss/progress (PlZonkey): the same sum as loss/total, with the terms whose difficulty
@@ -2907,20 +2965,9 @@ class ZonkeyLayer(nn.Module):
         existance_cutoff: float = 0.1,
         treat_as_noisy: bool = False,
         use_self_cond: Optional[bool] = None,
-        condition: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # use_self_cond: feed each step's estimate to the next step as the self-condition.
         # None: this level's SAMPLE_SELF_COND (default on); needs Config.USE_SELF_COND.
-        # condition [B, CV, D] (Config.AR_SAMPLER_WEIGHT of the level above): a prediction of the
-        # code by the level above's AR pass. It is the self-condition of EVERY sampler step, with
-        # the AR token on the time embedding, exactly the input the sampler term trains
-        # (calculate_interface_consistency_loss): the sample starts from noise and the
-        # prediction steers it. The final clean decode is the ordinary one.
-        if condition is not None:
-            assert fixed_vectors is None and fixed_compressed_vectors is None, "condition: the sample starts from noise"
-            batch_size = condition.shape[0]
-            condition = condition.reshape(batch_size, Config.COMPRESSION_VECTORS[self.level], Config.D_MODEL[self.level])
-        cond_token = getattr(self, "ar_time_token", None) if condition is not None else None
         device = Config.DEVICE
         d_model = Config.D_MODEL[self.level]
         compression_vectors = Config.COMPRESSION_VECTORS[self.level]
@@ -2985,10 +3032,7 @@ class ZonkeyLayer(nn.Module):
         if num_diffusion_steps <= 0:
             # Single denoiser evaluation at t_start (used to decode a known compressed
             # vector, optionally with a little noise).
-            if condition is not None:
-                denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_start, self_cond=condition, time_token=cond_token)
-            else:
-                denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_start)
+            denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_start)
         else:
             us = torch.linspace(u_start, 0.0, num_diffusion_steps + 1, dtype=torch.float64)
             ts = self.u_to_t(us).to(device=device, dtype=torch.float32)
@@ -2999,11 +3043,7 @@ class ZonkeyLayer(nn.Module):
                 t_cur = ts[step]
                 t_next = ts[step + 1]
                 t_cur_b = t_cur.expand(batch_size)
-                if condition is not None:
-                    denoised, is_real_inferred = self.compressed_to_denoised(
-                        x_t, t_cur_b, self_cond=condition, time_token=cond_token)
-                else:
-                    denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_cur_b, self_cond=self_cond)
+                denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_cur_b, self_cond=self_cond)
                 # Data prediction: re-compress the predicted clean sequence to get x1_hat.
                 x1_hat = self.compress(denoised, is_real_inferred)
                 if feed_estimate:
@@ -3047,7 +3087,7 @@ class ZonkeyLayer(nn.Module):
 
     @torch.no_grad()
     def ar_generate(self, num_children: int, prompt: Optional[torch.Tensor] = None,
-                    feedback: str = "recompress", sample_steps: Optional[int] = None) -> torch.Tensor:
+                    feedback: str = "recompress") -> torch.Tensor:
         """Continue a sequence of child codes with the AR pass (Config.AR_WEIGHT).
 
         prompt: [n, D] child codes of this level (codes of the level below) in document order;
@@ -3056,15 +3096,13 @@ class ZonkeyLayer(nn.Module):
         in training: it has no code of its own unit in the prompt, only the children before the
         one it predicts, and its last output is the prediction of the next child.
 
-        feedback "recompress": the level below decodes the prediction with its ar_time_token in
-        the time slot and compresses that decode again; this code, of the kind the AR pass read
-        in training, is appended and returned. "raw": the prediction itself is appended.
-        "sample" (Config.AR_SAMPLER_WEIGHT): the level below draws the child with its own
-        sampler, started from noise with the prediction as the self-condition of every step
-        (generate(condition=...)), in sample_steps steps (None: Config.AR_SAMPLE_STEPS, else
-        that level's SAMPLE_STEPS); the code of the sample's decode is appended.
+        feedback "recompress": the level below decodes the prediction as in training
+        (lower.ar_decode_passes: one pass with its ar_time_token in the time slot, or
+        AR_DECODE_PASSES passes) and compresses the last decode again; this code, of the kind
+        the AR pass read in training, is appended and returned. "raw": the prediction itself is
+        appended.
 
-        "recompress" and "raw" are deterministic. Returns the new children [num_children, D]."""
+        Deterministic (no sampling noise). Returns the new children [num_children, D]."""
         assert self.level > 0 and self.k == 1, "the AR pass exists at levels >= 1 with one token per child"
         lower = self.previous_layer
         dev = self.null_self_cond.device
@@ -3084,17 +3122,14 @@ class ZonkeyLayer(nn.Module):
             pred = self.norm_tokens(self.denoiser(x, existence, causal=True)[:, -1:, :])     # [1, 1, D]
             if feedback == "recompress":
                 low = self._reshape_as_lower_compressed(pred.reshape(1, D))
-                seq, real = lower.compressed_to_denoised(low, t0, self_cond=None,
-                                                         time_token=getattr(lower, "ar_time_token", None))
-                nxt = self.norm_tokens(lower.compress(seq, real).reshape(1, 1, D))
-            elif feedback == "sample":
-                low = self._reshape_as_lower_compressed(pred.reshape(1, D))
-                steps = sample_steps if sample_steps is not None else getattr(Config, "AR_SAMPLE_STEPS", None)
-                seq, _, real = lower.generate(condition=low, noise_level=1.0,
-                                              num_diffusion_steps=None if steps is None else int(steps))
+                if getattr(lower, "ar_time_token", None) is not None:
+                    passes = max(1, int(self._level_setting("AR_DECODE_PASSES", 1) or 1))
+                    seq, real = lower.ar_decode_passes(low, passes)[-1]
+                else:
+                    seq, real = lower.compressed_to_denoised(low, t0, self_cond=None)
                 nxt = self.norm_tokens(lower.compress(seq, real).reshape(1, 1, D))
             else:
-                assert feedback == "raw", f"feedback {feedback!r}: expected 'recompress', 'sample' or 'raw'"
+                assert feedback == "raw", f"feedback {feedback!r}: expected 'recompress' or 'raw'"
                 nxt = pred
             ctx = torch.cat([ctx, nxt[0]], dim=0)
             new.append(nxt[0])

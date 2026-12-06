@@ -280,12 +280,12 @@
         0.025,
         0.025
     ],
-    "AR_SAMPLER_WEIGHT": [
-        0.0,
-        0.1,
-        0.1
+    "AR_DECODE_PASSES": [
+        1,
+        2,
+        2
     ],
-    "AR_SAMPLE_STEPS": 32,
+    "AR_SNAP_TARGET": true,
     "AR_RANDOM_NEGATIVES": 256,
     "AR_GUESS_NEGATIVES": 3,
     "AR_GUESS_WEIGHT": 0.0,
