@@ -110,6 +110,71 @@ def test_three_dimensional_codes_are_flattened():
     assert abs(float(a) - float(b)) < 1e-6
 
 
+def test_in_the_model():
+    """The term and the new measurements in a small three-level model on the CPU."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_swiglu_normuon as base          # stubs tensorboard when it is missing, sets the CPU config
+    from configs.default_config import Config
+    keep = {k: getattr(Config, k) for k in dir(Config) if k.isupper()}
+    try:
+        from models.zonkey import Zonkey, aggregate_leveled_losses, aggregate_progress
+
+        def t(v):
+            v = v if torch.is_tensor(v) else v.tensor
+            return v if v.ndim == 0 else v.mean()
+
+        def run(weight, diagnostics):
+            base._stacked_config()
+            Config.ISOTROPY_WEIGHT = weight
+            torch.manual_seed(0)
+            model = Zonkey()
+            model.train()
+            for layer in model.layers:
+                layer.diagnostics_this_step = diagnostics
+            torch.manual_seed(1)
+            texts = torch.randint(3, 60, (Config.BATCH_SIZE, Config.MAX_DOC_LENGTHS[0]))
+            _, losses = model.forward({"full_texts": texts})
+            return model, losses
+
+        levels = range(len(Config.D_MODEL))
+        # off and no diagnostics: nothing of the term is computed; the cheap measurements are there
+        _, a = run(None, False)
+        for l in levels:
+            assert "reg_isotropy_loss" not in a[l] and "metric_code_directions" not in a[l]
+            assert float(t(a[l]["metric_children_per_unit"])) >= 1.0
+            assert float(t(a[l]["metric_docs_dropped"])) >= 0.0
+        # off, diagnostics step: the measure and the round trip are logged, no loss term
+        _, b = run(None, True)
+        for l in levels:
+            assert "reg_isotropy_loss" not in b[l]
+            assert float(t(b[l]["metric_code_directions"])) >= 1.0
+            assert 0.0 <= float(t(b[l]["metric_roundtrip_angle_deg"])) <= 180.0
+            assert not t(b[l]["metric_code_directions"]).requires_grad
+        # on: weight * log(D / directions), with a gradient into this level's Compressor
+        w = [0.05, 0.03, 0.02]
+        model, c = run(w, False)
+        for l in levels:
+            D = Config.COMPRESSION_VECTORS[l] * Config.D_MODEL[l]
+            want = w[l] * math.log(D / float(t(c[l]["metric_code_directions"])))
+            assert abs(float(t(c[l]["reg_isotropy_loss"])) - want) < 1e-4, (l, want)
+            params = [p for p in model.layers[l].compressor.parameters() if p.requires_grad]
+            g = torch.autograd.grad(t(c[l]["reg_isotropy_loss"]), params, allow_unused=True, retain_graph=True)
+            assert any(x is not None and float(x.abs().sum()) > 0 for x in g), l
+        # the other terms keep their weight and loss/progress is the same sum
+        assert abs(float(aggregate_progress(a)[0]) - float(aggregate_progress(c)[0])) < 1e-5
+        extra = 0.0
+        weights = getattr(Config, "LEVEL_LOSS_WEIGHT", None) or [1.0] * len(levels)
+        for l in levels:
+            n = sum(1 for k, v in c[l].items()
+                    if not (k == "avg_bos_prob" or k.startswith("metric_") or k.startswith(("ar_", "layer_", "reg_"))))
+            extra += float(weights[l]) * float(t(c[l]["reg_isotropy_loss"])) / n
+        diff = float(aggregate_leveled_losses(c)[0]) - float(aggregate_leveled_losses(a)[0])
+        assert abs(diff - extra) < 1e-4, (diff, extra)
+    finally:
+        for k, v in keep.items():
+            setattr(Config, k, v)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
