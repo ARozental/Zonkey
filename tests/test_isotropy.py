@@ -117,7 +117,8 @@ def test_in_the_model():
     from configs.default_config import Config
     keep = {k: getattr(Config, k) for k in dir(Config) if k.isupper()}
     try:
-        from models.zonkey import Zonkey, aggregate_leveled_losses, aggregate_progress
+        from models.zonkey import (Zonkey, aggregate_leveled_losses, aggregate_progress,
+                                   _as_loss_tensor, METRIC_LOSS_KEYS, EXTRA_LOSS_PREFIXES)
 
         def t(v):
             v = v if torch.is_tensor(v) else v.tensor
@@ -166,7 +167,8 @@ def test_in_the_model():
         weights = getattr(Config, "LEVEL_LOSS_WEIGHT", None) or [1.0] * len(levels)
         for l in levels:
             n = sum(1 for k, v in c[l].items()
-                    if not (k == "avg_bos_prob" or k.startswith("metric_") or k.startswith(("ar_", "layer_", "reg_"))))
+                    if not (k in METRIC_LOSS_KEYS or k.startswith("metric_") or k.startswith(EXTRA_LOSS_PREFIXES))
+                    and _as_loss_tensor(v) is not None)
             extra += float(weights[l]) * float(t(c[l]["reg_isotropy_loss"])) / n
         diff = float(aggregate_leveled_losses(c)[0]) - float(aggregate_leveled_losses(a)[0])
         assert abs(diff - extra) < 1e-4, (diff, extra)
