@@ -60,6 +60,13 @@ class Config:
     # nearest neighbour, so the loss spreads distinct texts instead of pushing the codes of one word
     # apart. False: neighbours from other documents whatever their text, as before.
     COVERAGE_SKIP_SAME_TEXT = False
+    # Per level, None / 0 = off. Weight of the isotropy term (utils/helper_functions.compute_isotropy_loss):
+    # log(D * E), E the mean squared cosine between the codes of two different texts, so 1 / E is the
+    # number of directions of the sphere the codes use and the term is zero when they use all D.
+    # Logged as reg_isotropy_loss (added on top of the level's mean like the other "reg_" terms: the
+    # other terms keep their weight and loss/progress is the same sum with or without it) and
+    # metric_code_directions (1 / E; with the weight off, on diagnostics steps only).
+    ISOTROPY_WEIGHT = None
     LEVEL_LOSS_WEIGHT = [1,1]
     WORKING_LEVEL_LOSS_WEIGHT = 1.0
     EPS = 1e-7
@@ -345,6 +352,14 @@ class Config:
     # what it is once units are reconstructed, so an unramped relative price presses hardest before
     # a boundary can pay for itself. RATE_PRICE_SCALE is the current factor, set by the trainer.
     RATE_PRICE_RAMP_STEPS = 0
+    # The shape of the price (RATE_TERM "price" / "relative_price"): None or 1 = every boundary costs
+    # COMPRESSION_PENALTY whatever the rate. p > 1 (one number or one per level): a boundary costs
+    # COMPRESSION_PENALTY * (RATE_PRICE_REFERENCE / compression) ** (p - 1), compression counted in
+    # vectors (children per unit / COMPRESSION_VECTORS). At the reference compression the price is
+    # COMPRESSION_PENALTY; below it boundaries cost more, beyond it less. No target: the term rises
+    # with the rate everywhere.
+    RATE_PRICE_POWER = None
+    RATE_PRICE_REFERENCE = 2.0
     RATE_PRICE_SCALE = 1.0
     MIN_SEGMENT_LENGTH = [None, None, None, None, None, None]
 

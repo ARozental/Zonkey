@@ -58,6 +58,27 @@ def test_rate_terms():
                                 allow_unused=True, retain_graph=True)
         assert any(x is not None and float(x.abs().sum()) > 0 for x in g)
 
+        # the shape of the price: p = 2 at levels 1 and 2, level 0 keeps the constant price
+        Config.RATE_PRICE_POWER = [1, 2, 2]
+        model, q = _run("price", pen, target=(0.9, 0.9, 0.9))
+        for l in range(3):
+            G = float(_t(q[l]["avg_bos_prob"]))
+            C = Config.COMPRESSION_VECTORS[l] / model.layers[l].k
+            want = pen[l] * G if l == 0 else pen[l] * G * (2.0 * C * G) / 2.0
+            assert abs(float(_t(q[l]["average_bos_loss"])) - want) < 1e-6, (l, G, want)
+        # at a compression of 2x (C * rate = 1/2) one more boundary costs exactly the penalty,
+        # at 1x twice as much, at 4x half as much
+        for comp, factor in ((2.0, 1.0), (1.0, 2.0), (4.0, 0.5)):
+            C = Config.COMPRESSION_VECTORS[1] / model.layers[1].k
+            G = torch.tensor(1.0 / (C * comp), requires_grad=True)
+            term = pen[1] * G * (2.0 * C * G) / 2.0
+            (slope,) = torch.autograd.grad(term, G)
+            assert abs(float(slope) - pen[1] * factor) < 1e-6, (comp, float(slope))
+        g = torch.autograd.grad(_t(q[1]["average_bos_loss"]), [p for p in model.layers[1].segment_splitter.parameters() if p.requires_grad],
+                                allow_unused=True, retain_graph=True)
+        assert any(x is not None and float(x.abs().sum()) > 0 for x in g)
+        Config.RATE_PRICE_POWER = None
+
         # the ramp: the layers scale the price by Config.RATE_PRICE_SCALE, which the trainer sets
         Config.RATE_PRICE_SCALE = 0.25
         _, h = _run("price", pen, target=(0.9, 0.9, 0.9))

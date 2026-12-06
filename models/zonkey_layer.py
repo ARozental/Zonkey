@@ -8,7 +8,7 @@ from typing import Tuple, Optional
 import math
 import torch.nn.functional as F
 from losses.reconstruction import calculate_reconstruction_loss,calculate_token_loss,gathered_dot
-from utils.helper_functions import calculate_mean_similarity,expected_l2_norm,calculate_spherical_uniformity_loss,compute_improved_coverage_loss,arc_cosine_similarity_seq
+from utils.helper_functions import calculate_mean_similarity,expected_l2_norm,calculate_spherical_uniformity_loss,compute_improved_coverage_loss,arc_cosine_similarity_seq,compute_isotropy_loss
 from splitter.segment_splitter import SegmentSplitter, child_tokens
 from splitter.stitcher import Stitcher
 from utils.content_id import span_content_id, slot_source_ids
@@ -1367,7 +1367,17 @@ class ZonkeyLayer(nn.Module):
         idx = torch.randperm(n, device=clean_compressed.device)[:k]
         codes = clean_compressed[idx]
         zeros = torch.zeros(k, device=codes.device, dtype=codes.dtype)
-        exact, _ = self.compressed_to_denoised(codes, zeros)
+        exact, exact_real = self.compressed_to_denoised(codes, zeros)
+        # Round trip: the angle between a real code and the code of its own decode (what the
+        # samplers and ar_generate's "recompress" feed back), read at t=0 and, where the level
+        # above has an AR pass, with the AR time token.
+        flat = F.normalize(codes.reshape(k, -1).float(), p=2, dim=-1)
+        back = F.normalize(self.compress(exact, exact_real).reshape(k, -1).float(), p=2, dim=-1)
+        out["metric_roundtrip_angle_deg"] = torch.rad2deg(torch.acos((flat * back).sum(-1).clamp(-1.0, 1.0))).mean().detach()
+        if getattr(self, "ar_time_token", None) is not None:
+            ar_seq, ar_real = self.compressed_to_denoised(codes, zeros, time_token=self.ar_time_token)
+            back = F.normalize(self.compress(ar_seq, ar_real).reshape(k, -1).float(), p=2, dim=-1)
+            out["metric_roundtrip_ar_angle_deg"] = torch.rad2deg(torch.acos((flat * back).sum(-1).clamp(-1.0, 1.0))).mean().detach()
         noisy_codes = self.add_noise(codes, torch.full((k,), 0.0025, device=codes.device, dtype=codes.dtype))
         noisy, _ = self.compressed_to_denoised(noisy_codes, zeros)
         owned = is_real_label[idx] > 0.5
@@ -1547,6 +1557,21 @@ class ZonkeyLayer(nn.Module):
                     has_word = keep.bool().any(-1) & m
                     if bool(has_word.any()):
                         metrics["metric_child_word_admitted" + suffix] = (words_m.sum() / has_word.sum()).float().detach()
+                # Text behind the unit: the 1st and 3rd character after the teacher's unit, where
+                # the teacher decode is confident there. Inside the unit a predicted code can be
+                # right by carrying what the code before it already held; behind it, it must say
+                # what comes next.
+                n_keep = keep.bool().sum(-1)
+                L_t = keep.shape[1]
+                rows_t = torch.arange(num_samples, device=keep.device)
+                for name, off in (("1", 0), ("3", 2)):
+                    at = (n_keep + off).clamp(max=L_t - 1)
+                    ok_t = (n_keep > 0) & (n_keep + off < L_t) & (teacher_prob[rows_t, at] >= 0.5)
+                    hit_t = student_ids[rows_t, at] == teacher_ids[rows_t, at]
+                    for suffix, m in groups:
+                        ok_m = ok_t & m
+                        if bool(ok_m.any()):
+                            metrics["metric_child_tail_char_acc_" + name + suffix] = ((hit_t & ok_m).sum() / ok_m.sum()).float().detach()
         else:
             # The lower level's decodes compared per grandchild (k tokens each when lower.k > 1).
             if lower.k > 1:
@@ -1779,6 +1804,8 @@ class ZonkeyLayer(nn.Module):
             renamed = {"metric_interface_p": "metric_ar_bank_p", "metric_interface_right_pick": "metric_ar_right_pick",
                        "metric_child_char_acc": "metric_ar_child_char_acc", "metric_child_word_acc": "metric_ar_child_word_acc",
                        "metric_child_word_admitted": "metric_ar_child_word_admitted",
+                       "metric_child_tail_char_acc_1": "metric_ar_tail_char_acc_1",
+                       "metric_child_tail_char_acc_3": "metric_ar_tail_char_acc_3",
                        "metric_child_cos": "metric_ar_child_cos",
                        "progress_interface_sequence_loss": "metric_ar_reconstruction_unweighted"}
             for old, new in renamed.items():
@@ -2362,6 +2389,20 @@ class ZonkeyLayer(nn.Module):
                 content_ids=window_ids if same_text else None,
                 memory_ids=self._drifting_queue_ids if same_text else None,
             )
+        # Isotropy term (Config.ISOTROPY_WEIGHT): the codes of different texts spread over the
+        # directions of the sphere. Same read-only use of the queue as the coverage loss. With
+        # the weight off the measure is still logged on diagnostics steps.
+        iso_w = float(self._level_setting("ISOTROPY_WEIGHT", 0.0) or 0.0)
+        isotropy_loss, code_directions = None, None
+        if iso_w != 0.0 or self.diagnostics_this_step:
+            with torch.set_grad_enabled(iso_w != 0.0 and torch.is_grad_enabled()):
+                isotropy_loss, code_directions = compute_isotropy_loss(
+                    clean_compressed,
+                    memory_queue=self._drifting_queue,
+                    memory_valid=self._drifting_queue.abs().amax(dim=-1) > 0,
+                    content_ids=window_ids,
+                    memory_ids=self._drifting_queue_ids if window_ids is not None else None,
+                )
         self._pending_clean_for_queue = clean_compressed.detach()
         self._pending_ids_for_queue = window_ids.detach() if window_ids is not None else None
 
@@ -2398,6 +2439,10 @@ class ZonkeyLayer(nn.Module):
         losses = {}
         if clean_uniformity is not None:
             losses["coverage_loss"] = clean_uniformity * Config.COVERAGE_WEIGHT[self.level]
+        if isotropy_loss is not None and iso_w != 0.0:
+            losses["reg_isotropy_loss"] = isotropy_loss * iso_w
+        if code_directions is not None:
+            losses["metric_code_directions"] = code_directions
         losses["clean_bos_loss"] = clean_losses["bos_loss"]
         if "layer_bos_loss" in clean_losses:
             losses["layer_clean_bos_loss"] = clean_losses["layer_bos_loss"]
@@ -2603,9 +2648,17 @@ class ZonkeyLayer(nn.Module):
             return None, None, None, losses, None, None, None, None, None
 
 
+        # Documents with text that got no unit: the batch's window cap (MAX_SEQUENCES_PER_BATCH)
+        # was reached before them (the Splitter stops at the first document that does not fit).
+        docs_with_text = (is_real_doc_position_boolean.float().sum(dim=1) > 0).sum()
         num_actual_docs = torch.count_nonzero(num_sentences_per_doc) 
         num_sentences_per_doc = num_sentences_per_doc[0:num_actual_docs]
         input_sequence = input_sequence[0:num_actual_docs]
+        losses["metric_docs_dropped"] = (docs_with_text - num_actual_docs).float().detach()
+        # Children per unit as realised in this batch (crop ends cut the last unit short, so on
+        # short crops this is below k / avg_bos_prob, the length on running text).
+        kept_children = is_real_doc_position_boolean[0:num_actual_docs].float().sum() / self.k
+        losses["metric_children_per_unit"] = (kept_children / num_sentences_per_doc.sum().clamp_min(1)).detach()
 
         stitched_docs = None
         null_losses = getattr(Config, "STITCHER", True) and getattr(Config, "STITCHER_NULL_LOSSES", True) and self.k == 1
@@ -2644,7 +2697,23 @@ class ZonkeyLayer(nn.Module):
                 ref = ref.detach().float().mean()
                 losses["metric_rate_price"] = price * ref
                 price = price * ref
-            losses["average_bos_loss"] = price * G
+            # RATE_PRICE_POWER p (one number or one per level; None / 1: a constant price per
+            # boundary, the term above). With p > 1 the price of one more boundary follows the
+            # level's compression x = k / (C * rate), counted in vectors:
+            #     COMPRESSION_PENALTY * (RATE_PRICE_REFERENCE / x) ** (p - 1)
+            # so COMPRESSION_PENALTY is the price per boundary at a compression of
+            # RATE_PRICE_REFERENCE (2x), a boundary costs more below that and less beyond it.
+            # The term rises with the rate everywhere: a price, not a target.
+            power = getattr(Config, "RATE_PRICE_POWER", None)
+            if isinstance(power, (list, tuple)):
+                power = power[self.level] if self.level < len(power) else power[-1]
+            power = 1.0 if power is None else float(power)
+            if power != 1.0:
+                reference = float(getattr(Config, "RATE_PRICE_REFERENCE", 2.0))
+                vectors_per_child_token = G * (Config.COMPRESSION_VECTORS[self.level] / self.k)   # 1 / compression
+                losses["average_bos_loss"] = price * G * (reference * vectors_per_child_token) ** (power - 1.0) / power
+            else:
+                losses["average_bos_loss"] = price * G
 
         losses["patch_loss"] = patch_loss*10
         losses["short_sentence_loss"] = short_sentence_loss*10

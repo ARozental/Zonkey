@@ -26,7 +26,7 @@ class SameDirCheckpointIO(TorchCheckpointIO):
         _os.replace(tmp, path)
 import torch
 import torch.nn.functional as F
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 import math
 
 def expected_l2_norm(d):
@@ -430,6 +430,81 @@ def compute_improved_coverage_loss(
     nearest_distance = torch.sqrt((2.0 - 2.0 * max_sim_nn).clamp_min(Config.EPS))
     per_row = -torch.log(nearest_distance.clamp_min(Config.EPS))
     return (per_row * valid_rows).sum() / valid_rows.sum().clamp_min(1.0)
+
+
+@torch._dynamo.disable
+def compute_isotropy_loss(
+    z: torch.Tensor,
+    memory_queue: Optional[torch.Tensor] = None,   # (Q, flat_dim), flattened + normalized, no grad
+    memory_valid: Optional[torch.Tensor] = None,   # (Q,) bool, False for unfilled queue rows
+    content_ids: Optional[torch.Tensor] = None,    # (B,) content id per vector, < 0 = none
+    memory_ids: Optional[torch.Tensor] = None,     # (Q,) content ids of the queue rows
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """How many directions of the sphere the codes use (Config.ISOTROPY_WEIGHT).
+
+    E = the mean squared cosine between the codes of two different texts. It is the squared
+    Frobenius norm of the codes' second-moment matrix: 1/D when all D directions are used alike,
+    1 when every code points the same way. 1/E is the number of directions in use (the
+    participation ratio). It is estimated from pairs, so unlike the eigenvalues of one batch's
+    Gram matrix it is not capped by the number of codes in the batch.
+
+    Returns (loss, directions): loss = log(D * E), zero when all directions are in use, and the
+    same reward for every doubling of the directions in use at any stage (a penalty on E itself
+    weakens with E and, on centred codes, falls when the codes merely move toward their mean);
+    directions = 1 / E, detached.
+
+    Pairs: each code of this batch with every other code of the batch and with every filled row
+    of the memory queue. The gradient reaches the batch's codes only. A pair of two windows with
+    the same content id is left out, and each text weighs the same however often it occurs (a
+    row or column weighs 1 / the number of candidates with its id), so " the" a hundred times
+    over does not set the measure. The KoLeo term next to it spreads each code from its nearest
+    neighbour; this one spreads the codes over the directions.
+    """
+    B = z.shape[0]
+    z_norm = F.normalize(z.reshape(B, -1).float(), dim=-1)
+    D = z_norm.shape[1]
+    dev = z_norm.device
+    if memory_queue is not None and memory_queue.shape[0] > 0:
+        Q = memory_queue.shape[0]
+        candidates = torch.cat([memory_queue.detach().float(), z_norm], dim=0)
+        cand_ok = torch.cat([
+            memory_valid.reshape(-1).bool() if memory_valid is not None
+            else torch.ones(Q, dtype=torch.bool, device=dev),
+            torch.ones(B, dtype=torch.bool, device=dev)])
+    else:
+        Q = 0
+        candidates = z_norm
+        cand_ok = torch.ones(B, dtype=torch.bool, device=dev)
+
+    pair_ok = cand_ok.unsqueeze(0).repeat(B, 1)
+    pair_ok[:, Q:] &= ~torch.eye(B, dtype=torch.bool, device=dev)
+    weight = cand_ok.to(z_norm.dtype)
+    if content_ids is not None:
+        q_ids = content_ids.reshape(-1).to(dev).long()
+        if Q > 0:
+            m_ids = (memory_ids.reshape(-1).to(dev).long() if memory_ids is not None
+                     else torch.full((Q,), -1, dtype=torch.long, device=dev))
+            cand_ids = torch.cat([m_ids, q_ids], dim=0)
+        else:
+            cand_ids = q_ids
+        has_id = (cand_ids >= 0) & cand_ok
+        pair_ok &= ~((q_ids.unsqueeze(1) >= 0) & (q_ids.unsqueeze(1) == cand_ids.unsqueeze(0)))
+        # Occurrences of each id among the candidates (fixed shapes: a sort and two searches).
+        keyed = torch.where(has_id, cand_ids, torch.full_like(cand_ids, -1))
+        ordered = torch.sort(keyed).values
+        count = (torch.searchsorted(ordered, keyed, right=True)
+                 - torch.searchsorted(ordered, keyed, right=False)).clamp_min(1)
+        weight = torch.where(has_id, weight / count.to(weight.dtype), weight)
+
+    sim = z_norm @ candidates.t()                               # (B, Q + B)
+    w = weight[Q:].unsqueeze(1) * weight.unsqueeze(0) * pair_ok.to(z_norm.dtype)
+    total = w.sum()
+    if not bool(total > 0):
+        zero = z_norm.sum() * 0.0
+        return zero, zero.detach()
+    E = ((sim * sim) * w).sum() / total
+    E = E.clamp_min(1e-12)
+    return torch.log(E * D), (1.0 / E).detach()
 
 
 def compute_drifting_loss(
