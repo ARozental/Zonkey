@@ -121,7 +121,9 @@ class PlZonkey(pl.LightningModule):
             # Every stack shares nn.Module._call_impl, and each level, grad mode and batch
             # shape is its own compiled variant: the default limit of 8 per frame would be
             # used up and the rest would silently run uncompiled.
-            torch._dynamo.config.recompile_limit = max(int(torch._dynamo.config.recompile_limit), 64)
+            torch._dynamo.config.recompile_limit = max(int(torch._dynamo.config.recompile_limit), 256)
+            if hasattr(torch._dynamo.config, "cache_size_limit"):
+                torch._dynamo.config.cache_size_limit = max(int(torch._dynamo.config.cache_size_limit), 256)
         self.tb_writer = writer
         # EMA of weights (generation samples from the EMA copy). Stored on CPU to
         # keep GPU memory free; updated in place (one persistent buffer, not realloc).

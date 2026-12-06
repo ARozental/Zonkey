@@ -35,6 +35,15 @@ def _mark_batch_dynamic(*tensors):
             torch._dynamo.maybe_mark_dynamic(t, 0)
 
 
+@torch._dynamo.disable(recursive=False)
+def _run_compiled_stack(stack, dynamic_tensors: tuple, *args, **kwargs):
+    """Call a stack compiled in place (PlZonkey, COMPILE_TRANSFORMER_STACKS) through its own
+    compiled entry instead of inlining a fresh copy into every outer dynamo resume frame, and
+    mark its batch-sized inputs dynamic before entering dynamo so step 0 compiles dynamic s0."""
+    _mark_batch_dynamic(*dynamic_tensors)
+    return stack(*args, **kwargs)
+
+
 def _level_value(name: str, level: int, default=0.0):
     """Entry `level` of a per-level Config list, or `default` when unset."""
     values = getattr(Config, name, None)
@@ -324,6 +333,9 @@ class ZonkeyLayer(nn.Module):
         # level above uses them as its vocabulary of real codes (interface loss, C4c).
         self._last_doc_codes = None
         self._last_doc_ids = None
+        # Bound once so dynamo never sees a fresh method object id (and cache-line invalidation on
+        # GC) on every compressed_to_denoised call.
+        self._existence_fn = self._existence_after_layer
 
         checkpoint_scope = getattr(Config, "GRADIENT_CHECKPOINT_SCOPE", "all")
         if Config.USE_GRADIENT_CHECKPOINTING and checkpoint_scope in ("all", "passes"):
@@ -562,8 +574,7 @@ class ZonkeyLayer(nn.Module):
         x0 = torch.cat([self.compressor_cls_emd.expand(x0.shape[0], -1, -1), x0], dim=1)
         existence_probs = torch.cat([self.compressor_cls_existence_probs.expand(x0.shape[0], -1), existence_probs], dim=1)
 
-        _mark_batch_dynamic(x0, existence_probs)
-        x = self.compressor(x0, existence_probs)
+        x = _run_compiled_stack(self.compressor, (x0, existence_probs), x0, existence_probs)
 
         compressed = x[:, :Config.COMPRESSION_VECTORS[self.level]]
         batch_size = compressed.shape[0]
@@ -664,14 +675,14 @@ class ZonkeyLayer(nn.Module):
             queries = self.draft_queries.expand(batch_size, -1, -1).to(prompt.dtype)
             # Through __call__ (forward is decode) so a compiled decompressor is used (PlZonkey).
             draft_in = torch.cat([prompt, queries], dim=1)
-            _mark_batch_dynamic(draft_in)
             if self.decompressor_encoder:
                 # No existence yet (it is read from this draft): every query counts fully.
-                drafted = self.decompressor(draft_in, None, isolated_prefix=prompt_len,
-                                            queries_apart=bool(getattr(Config, "DECOMPRESSOR_QUERIES_APART", False))
-                                            )[:, prompt_len:, :]
+                drafted = _run_compiled_stack(
+                    self.decompressor, (draft_in,), draft_in, None, isolated_prefix=prompt_len,
+                    queries_apart=bool(getattr(Config, "DECOMPRESSOR_QUERIES_APART", False)),
+                )[:, prompt_len:, :]
             else:
-                drafted = self.decompressor(draft_in)[:, prompt_len:, :]
+                drafted = _run_compiled_stack(self.decompressor, (draft_in,), draft_in)[:, prompt_len:, :]
             vectors = F.normalize(drafted, p=2, dim=-1) * self.dim_norm
         else:
             # Legacy 27-step self-feeding unroll (kept so old checkpoints decode as trained).
@@ -686,16 +697,18 @@ class ZonkeyLayer(nn.Module):
             self.ones.expand(decompressed.shape[0], -1),
             is_real_inferred
         ], dim=1)
-        _mark_batch_dynamic(decompressed, cum_not_eos_expanded)
         reads_draft = self._level_setting("BOUNDARY_HEAD_READS_DRAFT", False)
+        dyn_tensors = (decompressed, cum_not_eos_expanded, vectors) if reads_draft else (decompressed, cum_not_eos_expanded)
         layer_existence = None
         if self.existence_per_layer:
-            denoised, later = self.denoiser(decompressed, cum_not_eos_expanded,
-                                            existence_fn=self._existence_after_layer,
-                                            existence_args=(vectors,) if reads_draft else ())
+            denoised, later = _run_compiled_stack(
+                self.denoiser, dyn_tensors, decompressed, cum_not_eos_expanded,
+                existence_fn=self._existence_fn,
+                existence_args=(vectors,) if reads_draft else (),
+            )
             layer_existence = [is_real_inferred] + [e[:, prompt_len:] for e in later]
         else:
-            denoised = self.denoiser(decompressed, cum_not_eos_expanded)
+            denoised = _run_compiled_stack(self.denoiser, dyn_tensors, decompressed, cum_not_eos_expanded)
         denoised = denoised[:, prompt_len:, :]
         denoised = self.norm_tokens(denoised)
         # BOUNDARY_HEAD_READS_DRAFT: the head reads the output plus the draft. Above level 0 the
@@ -730,7 +743,7 @@ class ZonkeyLayer(nn.Module):
             is_real_inferred
         ], dim=1)
 
-        denoised = self.denoiser(decompressed, cum_not_eos_expanded)
+        denoised = _run_compiled_stack(self.denoiser, (decompressed, cum_not_eos_expanded), decompressed, cum_not_eos_expanded)
 
         # Raw logit
         d1 = F.normalize(denoised[:, :Config.COMPRESSION_VECTORS[self.level], :].view(denoised.shape[0], -1), p=2, dim=-1) * self.upwards_norm
@@ -1351,8 +1364,7 @@ class ZonkeyLayer(nn.Module):
             m_tok = m.repeat_interleave(self.k, dim=1).unsqueeze(-1)
             x = torch.where(m_tok, mask_vec.expand(B, L, D), input_sequence)
             x = torch.cat([prefix, x], dim=1)
-            _mark_batch_dynamic(x, existence)
-            out = self.norm_tokens(self.denoiser(x, existence)[:, P:])
+            out = self.norm_tokens(_run_compiled_stack(self.denoiser, (x, existence), x, existence)[:, P:])
             guess = torch.where(m_tok, out, guess)
             has = has | m
         return self.as_children(guess), has
@@ -1620,18 +1632,9 @@ class ZonkeyLayer(nn.Module):
         child_teacher_sequence, child_teacher_real, child_weight = teacher_sequence, teacher_real, right_pick
         if snap:
             with torch.no_grad():
-                # On a right pick the target is the true child's teacher decode, already made;
-                # only the other slots need the decode of their nearest bank code.
-                wrong_rows = (right_pick < 0.5).nonzero(as_tuple=True)[0]
-                if wrong_rows.numel() > 0:
-                    if wrong_rows.numel() == 1:
-                        wrong_rows = wrong_rows.repeat(2)      # a batch of one would be its own compiled variant
-                    picked = self._reshape_as_lower_compressed(bank["codes"][nearest[wrong_rows]].to(target.dtype))
-                    picked_sequence, picked_real = lower.compressed_to_denoised(
-                        picked, t0[:wrong_rows.shape[0]], self_cond=None)
-                    child_teacher_sequence, child_teacher_real = teacher_sequence.clone(), teacher_real.clone()
-                    child_teacher_sequence[wrong_rows] = picked_sequence.to(child_teacher_sequence.dtype)
-                    child_teacher_real[wrong_rows] = picked_real.to(child_teacher_real.dtype)
+                picked = self._reshape_as_lower_compressed(bank["codes"][nearest].to(target.dtype))
+                picked = torch.where(right_pick.bool().view(-1, 1, 1), target, picked)
+                child_teacher_sequence, child_teacher_real = lower.compressed_to_denoised(picked, t0, self_cond=None)
                 child_weight = torch.ones_like(right_pick)
 
         # Content weight: the teacher's existence on the positions generation keeps.
@@ -1889,8 +1892,7 @@ class ZonkeyLayer(nn.Module):
         x = torch.cat([prefix, children], dim=1)
         existence = torch.cat([torch.ones(docs, P, device=x.device, dtype=children.dtype),
                                is_real_doc.to(children.dtype)], dim=1)
-        _mark_batch_dynamic(x, existence)
-        out = self.denoiser(x, existence, causal=True)
+        out = _run_compiled_stack(self.denoiser, (x, existence), x, existence, causal=True)
         pred = self.norm_tokens(out[:, P - 1:P - 1 + T])    # slot j: child j, from the prefix and children < j
 
         N = docs * T
@@ -2056,30 +2058,27 @@ class ZonkeyLayer(nn.Module):
 
         corrupted_input = input_sequence
 
-        if use_mask.any():
-            mask_vector_expanded = self.mask_vector.unsqueeze(0).unsqueeze(0).expand(batch_size, seq_len, hidden_dim)
-            corrupted_input = torch.where(
-                use_mask.unsqueeze(-1),
-                mask_vector_expanded,
-                corrupted_input
-            )
+        mask_vector_expanded = self.mask_vector.unsqueeze(0).unsqueeze(0).expand(batch_size, seq_len, hidden_dim)
+        corrupted_input = torch.where(
+            use_mask.unsqueeze(-1),
+            mask_vector_expanded,
+            corrupted_input
+        )
 
-        if use_random.any():
-            random_vectors = torch.randn(batch_size, seq_len, hidden_dim, device=device)
-            random_vectors = self.norm_tokens(random_vectors)
-            corrupted_input = torch.where(
-                use_random.unsqueeze(-1),
-                random_vectors,
-                corrupted_input
-            )
+        random_vectors = torch.randn(batch_size, seq_len, hidden_dim, device=device)
+        random_vectors = self.norm_tokens(random_vectors)
+        corrupted_input = torch.where(
+            use_random.unsqueeze(-1),
+            random_vectors,
+            corrupted_input
+        )
         x = corrupted_input
         if use_compressor:
             # The compressor's own layout: [CLS x CV; sequence], as in compress().
             prefix_len = Config.COMPRESSION_VECTORS[self.level]
             x = torch.cat([self.compressor_cls_emd.expand(x.shape[0], -1, -1), x], dim=1)
             is_real_inferred = torch.cat([self.compressor_cls_existence_probs.expand(x.shape[0], -1), is_real_inferred], dim=1)
-            _mark_batch_dynamic(x, is_real_inferred)
-            x = self.compressor(x, is_real_inferred)
+            x = _run_compiled_stack(self.compressor, (x, is_real_inferred), x, is_real_inferred)
         else:
             # The denoiser's decode layout (see _mlm_denoiser_prefix).
             prefix = self._mlm_denoiser_prefix(x.shape[0], x.dtype)
@@ -2088,8 +2087,7 @@ class ZonkeyLayer(nn.Module):
             is_real_inferred = torch.cat([
                 torch.ones(x.shape[0], prefix_len, device=is_real_inferred.device, dtype=is_real_inferred.dtype),
                 is_real_inferred], dim=1)
-            _mark_batch_dynamic(x, is_real_inferred)
-            x = self.denoiser(x, is_real_inferred)
+            x = _run_compiled_stack(self.denoiser, (x, is_real_inferred), x, is_real_inferred)
         x = x[:, prefix_len:]
         encoder_output = self.norm_tokens(x)
         if k > 1:   # whole children from here on
