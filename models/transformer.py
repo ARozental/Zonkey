@@ -252,6 +252,60 @@ class DecoderAttention(nn.Module):
             return output, new_cache
         return output      
 
+def expectation_attention_weights(scores: torch.Tensor, existence_probs: torch.Tensor,
+                                  allowed: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Probabilistic attention, the "expectation" rule (Config.PROBABILISTIC_ATTENTION; the other
+    rule, "bias", is the branch of ProbabilisticAttention.forward that adds log existence ratios
+    to the scores).
+
+    existence_probs [B, T] is the probability that each position is there: 1 on the prefix and on
+    the unit, falling behind every boundary, so non-increasing along T. Read it as the survival
+    function of the unit's last position E (P(E >= k) = existence[k]). Given that the query q is
+    there, the keys up to E are there and the later ones are not, and the attention is the
+    average over E of an ordinary softmax over the keys <= E:
+
+        w[q, k] = exp(s[q, k]) * sum_{e >= max(k, q)} P(E = e | E >= q) / sum_{j <= e} exp(s[q, j])
+
+    Every row of an existing query sums to one. A key behind the query gets at most
+    existence[k] / existence[q] whatever its score, and so do all the keys from k on together:
+    a boundary discounts what is read behind it by exactly its probability. Under the "bias"
+    rule the discount is a term inside one softmax, and a head undoes it with a higher score.
+    With existences of 0 and 1 the two rules are the same softmax over the existing keys.
+
+    scores [B, H, T, T] (query, key). allowed [T, T] bool (query, key), optional: pairs that
+    may attend at all (the decoding stacks' isolated prefix); every query must be allowed its
+    own position. Returns float32 weights [B, H, T, T]; call it with autocast off.
+    The cumulative sums are products with constant triangular matrices: plain matmuls, nothing
+    for the compiler to unroll. Scores enter as exp(score - the row's best score), and a score
+    more than 30 below the row's best counts as 30 below: that bounds every intermediate of the
+    backward pass in float32, and it changes a weight by more than 1e-13 only for a query whose
+    keys up to some end ALL score 30 below a key behind that end (those keys then share that
+    end's weight evenly instead of by their scores).
+    """
+    T = scores.shape[-1]
+    p = existence_probs.float()
+    ones = torch.ones(T, T, device=scores.device, dtype=torch.float32)
+    upper = torch.triu(ones)                                       # [k, e] = 1 where k <= e
+    lower = torch.tril(ones)                                       # [e, m] = 1 where e >= m
+    following = torch.cat([p[:, 1:], p.new_zeros(p.shape[0], 1)], dim=1)
+    end_mass = (p - following).clamp_min(0.0)                      # P(E = e), [B, T]
+    # P(E = e | E >= q), [B, q, e]: the masses from q on over their sum. That sum is existence[q]
+    # where the existence does not rise; taking the sum keeps every row a distribution anyway.
+    survive = torch.matmul(end_mass, lower)                        # sum_{e >= q} P(E = e), [B, T]
+    cond = end_mass[:, None, :] * upper / survive.clamp_min(1e-30)[:, :, None]
+    valid = (p > 0)[:, None, None, :]
+    if allowed is not None:
+        valid = valid & allowed[None, None]
+    s = scores.float()
+    top = s.masked_fill(~valid, float("-inf")).amax(dim=-1, keepdim=True).detach()
+    top = torch.where(torch.isfinite(top), top, torch.zeros_like(top))
+    a = torch.exp((s - top).clamp(-30.0, 0.0)) * valid.to(s.dtype)
+    partial = torch.matmul(a, upper).clamp_min(1e-30)              # S[q, e] = sum_{k <= e} a[q, k]
+    tail = torch.matmul(cond[:, None] / partial, lower)            # C[q, m] = sum_{e >= m} cond[q, e] / S[q, e]
+    own = torch.diagonal(tail, dim1=-2, dim2=-1).unsqueeze(-1)     # C[q, q], for the keys before q
+    return a * torch.where(upper.bool(), tail, own)
+
+
 class ProbabilisticAttention(nn.Module):    
     def __init__(self, d_model: int, n_heads: int, max_seq_len: int = 2048, dropout: float = 0.0):
         super().__init__()
@@ -279,10 +333,15 @@ class ProbabilisticAttention(nn.Module):
             self.gate_proj = nn.Linear(d_model, self.n_heads * self.d_k)
         else:
             self.gate_proj = None
+        # How a soft existence enters the attention (Config.PROBABILISTIC_ATTENTION, set by
+        # ZonkeyLayer on its Compressor, Decompressor and Denoiser): "bias" adds log existence
+        # ratios to the scores inside the softmax; "expectation" averages the softmax over where
+        # the unit ends (expectation_attention_weights). The causal read is the same under both.
+        self.existence_rule = "bias"
 
     def forward(
-        self, 
-        x: torch.Tensor, 
+        self,
+        x: torch.Tensor,
         existence_probs: Optional[torch.Tensor] = None,
         causal: bool = False,
         isolated_prefix: int = 0,
@@ -330,7 +389,7 @@ class ProbabilisticAttention(nn.Module):
             if existence_probs is not None:
                 attn_bias = attn_bias.masked_fill(~(existence_probs > 0).unsqueeze(1), float('-inf'))
             attn_bias = attn_bias.unsqueeze(1)
-        elif existence_probs is not None:
+        elif existence_probs is not None and self.existence_rule != "expectation":
             # exist_probs shape: (B, T)
             # Work in float32 log space for numerical stability
             log_exist = torch.log(existence_probs.float().clamp(min=1e-20))
@@ -360,15 +419,36 @@ class ProbabilisticAttention(nn.Module):
                 wall.diagonal().zero_()
             attn_bias = wall if attn_bias is None else attn_bias + wall
 
-        sdpa_mask = None if attn_bias is None else attn_bias.to(Q.dtype)
+        if self.existence_rule == "expectation" and existence_probs is not None and not causal:
+            allowed = None
+            if isolated_prefix > 0:
+                allowed = torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool)
+                allowed[:isolated_prefix, isolated_prefix:] = False
+                if queries_apart:
+                    allowed[isolated_prefix:, isolated_prefix:] = False
+                    allowed.fill_diagonal_(True)
+            # float32 whatever precision the stack runs in (_stack_precision): the sums over the
+            # keys and over the unit's end need the mantissa.
+            if Q.is_cuda and torch.is_autocast_enabled():
+                with torch.autocast("cuda", enabled=False):
+                    scores = torch.matmul(Q.float(), K.float().transpose(-2, -1)) * self.scale
+                    weights = expectation_attention_weights(scores, existence_probs, allowed)
+            else:
+                scores = torch.matmul(Q.float(), K.float().transpose(-2, -1)) * self.scale
+                weights = expectation_attention_weights(scores, existence_probs, allowed)
+            if self.training and self.dropout.p > 0:
+                weights = F.dropout(weights, p=self.dropout.p)
+            attn_output = torch.matmul(weights.to(V.dtype), V)
+        else:
+            sdpa_mask = None if attn_bias is None else attn_bias.to(Q.dtype)
 
-        # Apply Scaled Dot Product Attention (uses FlashAttention/MemoryEfficient kernels; softmax accumulates in fp32)
-        attn_output = F.scaled_dot_product_attention(
-            Q, K, V,
-            attn_mask=sdpa_mask,
-            dropout_p=self.dropout.p if self.training else 0.0,
-            scale=self.scale
-        )
+            # Apply Scaled Dot Product Attention (uses FlashAttention/MemoryEfficient kernels; softmax accumulates in fp32)
+            attn_output = F.scaled_dot_product_attention(
+                Q, K, V,
+                attn_mask=sdpa_mask,
+                dropout_p=self.dropout.p if self.training else 0.0,
+                scale=self.scale
+            )
 
         # === XSA in float32: avoids 16-bit cancellation on attention sinks ===
         attn_output = _xsa_project_out(attn_output, V)

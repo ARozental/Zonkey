@@ -255,6 +255,29 @@ class Config:
     # of a window's existence passes every boundary wherever boundary probabilities are read
     # (sampling, the Compressor, the shares, the existence label and estimate, generation).
     MAX_BOS_PROB = None
+    # How a soft existence (the probability that a position belongs to the unit) enters the
+    # attention of the Compressor, the Decompressor and the Denoiser.
+    # "bias" (every run so far): log(existence[key] / existence[query]) is added to the score of
+    # every key behind the query, inside the softmax. A head undoes it with a higher score.
+    # Measured on those runs: a level-0 code moved 55 degrees when the text behind its unit was
+    # replaced, the code of its own decode lay 38-50 degrees from it, and the level above
+    # learned to read the next unit out of the code before it instead of predicting it.
+    # "expectation": the weights are the average, over where the unit ends, of a softmax over
+    # the keys up to that end (transformer.expectation_attention_weights). A key behind the
+    # query gets at most existence[key] / existence[query] whatever its score (MAX_BOS_PROB
+    # 0.99 -> 1% behind a certain boundary), every row still sums to one, and with existences
+    # of 0 and 1 the two rules give the same weights. MAX_BOS_PROB is then the one setting for
+    # how much of the next unit a code holds, and the masked prediction sees past a unit's end
+    # only by that much too.
+    # level_k/metric_code_tail_dependence_deg logs what a code still takes from behind its unit
+    # (the angle it moves when those positions hold another window's content), and
+    # level_k/metric_bos_undecided_share the boundaries that still let text through (probability
+    # between 0.1 and 0.9).
+    PROBABILISTIC_ATTENTION = "bias"
+    # The Compressor's convolution (kernel 3) reads positions i-2, i-1, i, not i-1, i, i+1: the
+    # centred kernel mixes the first position behind a unit into its last one at full weight
+    # (at levels >= 1 that is the whole next child). Same weights and shapes.
+    COMPRESSOR_CONV_LEFT_ONLY = False
     # A soft band [p_lo, p_hi] for the Splitter's boundary logits z (sigmoid(z) before MAX_BOS_PROB's
     # scale); None = off. Outside the band the sigmoid saturates and the boundary cannot move any more.
     # Penalty per decided position for an excess e beyond the band's edge: w * e^2 within
@@ -327,6 +350,26 @@ class Config:
     # prediction gives the true child, the term that teaches the level below is taken only
     # where the prediction's nearest real code is the true child.
     AR_RECONSTRUCTION_WEIGHT = [0.0, 0.0, 0.0]
+    # The level below as the sampling head of the AR pass (per level, None/0 = off; needs
+    # AR_WEIGHT). A parallel decoder cannot turn one predicted vector into text when the next
+    # unit is uncertain: the prediction then lies between the possible units. So the next unit is
+    # SAMPLED, by the sampler the level below already has: its denoiser starts from noise and
+    # reads the prediction as the self-condition of every step (ZonkeyLayer.generate(condition=),
+    # ar_generate(feedback="sample")). This term trains exactly that input: for a sample of the
+    # predictions (INTERFACE_CONSISTENCY_SAMPLES) the level below denoises the TRUE child code at
+    # a noise level of its own schedule (pure noise included) with the prediction as its
+    # self-condition and the AR token on the time embedding, scored on the true child's content
+    # and existence. The gradient reaches both sides in one pass: the decoder learns to use a
+    # prediction, and the AR pass (and through the codes it reads, the Compressor below) learns
+    # to predict what makes the true child easy to denoise.
+    # level_k/ar_sampler_loss (outside loss/progress); metric_ar_sampler_char_acc[_noise[_plain]]
+    # at level 1 and metric_ar_sampler_cos[_noise[_plain]] above: how much of the child the
+    # conditioned denoise gets right, on mostly-noise states, and the same states without the
+    # prediction.
+    AR_SAMPLER_WEIGHT = None
+    # Sampler steps per generated child in ar_generate(feedback="sample") (None = the level
+    # below's SAMPLE_STEPS).
+    AR_SAMPLE_STEPS = 32
     # The AR terms stay off for the first AR_RAMP_START steps of the schedule and then come in
     # linearly over AR_RAMP_STEPS (0 and 0: full from the first step). Before the level below can
     # encode, the AR pass predicts codes that are about to change, and that only slows the upper

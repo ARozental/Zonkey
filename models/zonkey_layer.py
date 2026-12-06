@@ -86,9 +86,16 @@ def _frozen_parameters(module: nn.Module):
 
 
 class ResidualConv1d(nn.Module):
-    def __init__(self, d_model, kernel_size=3):
+    def __init__(self, d_model, kernel_size=3, left_only=False):
         super().__init__()
-        self.conv = nn.Conv1d(d_model, d_model, kernel_size=kernel_size, padding=kernel_size//2)
+        # left_only (Config.COMPRESSOR_CONV_LEFT_ONLY): position i reads positions i-2, i-1, i,
+        # never i+1. The centred kernel mixes the first position behind a unit into its last
+        # position at full weight, whatever its existence (at levels >= 1 that is the whole next
+        # child). Same weights and shapes either way.
+        self.left_only = bool(left_only)
+        self.kernel_size = int(kernel_size)
+        self.conv = nn.Conv1d(d_model, d_model, kernel_size=kernel_size,
+                              padding=0 if self.left_only else kernel_size//2)
         self.activation = nn.GELU()
         self.norm = nn.LayerNorm(d_model)
 
@@ -96,6 +103,8 @@ class ResidualConv1d(nn.Module):
         # x: (B, L, D)
         residual = x
         x = x.transpose(1, 2)
+        if self.left_only:
+            x = F.pad(x, (self.kernel_size - 1, 0))
         x = self.conv(x)
         x = x.transpose(1, 2)
         x = self.activation(x)
@@ -182,7 +191,9 @@ class ZonkeyLayer(nn.Module):
         self.compressor_cls_emd = nn.Parameter(torch.randn(1,Config.COMPRESSION_VECTORS[level],d_model,device=Config.DEVICE),requires_grad=True)
         self.compressor_cls_existence_probs = nn.Parameter(torch.ones(1,Config.COMPRESSION_VECTORS[level],device=Config.DEVICE),requires_grad=False)
 
-        self.local_feature_extractor = ResidualConv1d(d_model, kernel_size=3)
+        # Config.COMPRESSOR_CONV_LEFT_ONLY: see ResidualConv1d.
+        self.local_feature_extractor = ResidualConv1d(
+            d_model, kernel_size=3, left_only=bool(getattr(Config, "COMPRESSOR_CONV_LEFT_ONLY", False)))
 
         self.segment_splitter = SegmentSplitter(
             level=level,
@@ -215,11 +226,13 @@ class ZonkeyLayer(nn.Module):
         if self.ar_weight > 0:
             denoiser_len = max(denoiser_len, int(Config.MAX_DOC_LENGTHS[level]))
         # "This code was predicted by the AR pass of the level above": stands in the time slot
-        # when this level decodes such a code (AR_RECONSTRUCTION_WEIGHT of the level above).
+        # when this level decodes such a code (AR_RECONSTRUCTION_WEIGHT of the level above) or
+        # denoises with such a prediction as its self-condition (AR_SAMPLER_WEIGHT).
         # Built only then, so every other configuration keeps its parameter list.
         upper_ar = (level + 1 < Config.AGENT_LEVELS
                     and float(_level_value("AR_WEIGHT", level + 1, 0.0) or 0.0) > 0
-                    and float(_level_value("AR_RECONSTRUCTION_WEIGHT", level + 1, 0.0) or 0.0) > 0)
+                    and (float(_level_value("AR_RECONSTRUCTION_WEIGHT", level + 1, 0.0) or 0.0) > 0
+                         or float(_level_value("AR_SAMPLER_WEIGHT", level + 1, 0.0) or 0.0) > 0))
         self.ar_time_token = nn.Parameter(torch.zeros(d_model), requires_grad=True) if upper_ar else None
         self.denoiser = TransformerEncoder(
             d_model = Config.D_MODEL[level],
@@ -269,6 +282,7 @@ class ZonkeyLayer(nn.Module):
         self.existence_per_layer = bool(getattr(Config, "EXISTENCE_PER_LAYER", False))
         self.exists_layer_weight = float(_level_value("EXISTS_LAYER_WEIGHT", level, 1.0))
         self.ar_decoder = AutoregressiveDecoder(decompressor=self.decompressor, denoiser=self.denoiser) #no new weights here
+        self._set_existence_rule()
         # Learned inputs of the parallel draft (Config.PARALLEL_DRAFT): one per output
         # position, at the scale of every other sequence vector (norm ~ dim_norm).
         self.draft_queries = nn.Parameter(torch.randn(1, self.max_seq_len, d_model), requires_grad=True)
@@ -486,6 +500,22 @@ class ZonkeyLayer(nn.Module):
         the geodesic (noise_level=0 -> x, noise_level=1 -> noise). Stays on the sphere."""
         return self.flow_interpolate(x, noise_level)[0]
     
+    def _set_existence_rule(self):
+        """Config.PROBABILISTIC_ATTENTION on this level's three stacks that attend with a soft
+        existence: the Compressor (the Splitter's existence over a window), the Decompressor and
+        the Denoiser (the decoding module's own estimate). The Splitter's stack only ever sees
+        existences of 0 and 1, where the two rules give the same weights."""
+        rule = str(getattr(Config, "PROBABILISTIC_ATTENTION", "bias") or "bias")
+        assert rule in ("bias", "expectation"), f"PROBABILISTIC_ATTENTION {rule!r}: expected 'bias' or 'expectation'"
+        self.existence_rule = rule
+        for stack in (self.compressor, self.decompressor, self.denoiser):
+            found = 0
+            for module in stack.modules():
+                if isinstance(module, _transformer.ProbabilisticAttention):
+                    module.existence_rule = rule
+                    found += 1
+            assert found > 0 or stack is self.decompressor, "PROBABILISTIC_ATTENTION: a stack without a ProbabilisticAttention layer"
+
     def compress(self, x: torch.Tensor, existence_probs: torch.Tensor) -> torch.Tensor:
         x0 = x
         x0 = self.local_feature_extractor(x0)
@@ -1378,6 +1408,16 @@ class ZonkeyLayer(nn.Module):
             ar_seq, ar_real = self.compressed_to_denoised(codes, zeros, time_token=self.ar_time_token)
             back = F.normalize(self.compress(ar_seq, ar_real).reshape(k, -1).float(), p=2, dim=-1)
             out["metric_roundtrip_ar_angle_deg"] = torch.rad2deg(torch.acos((flat * back).sum(-1).clamp(-1.0, 1.0))).mean().detach()
+        # What a code takes from the text behind its unit: the angle between the code of a window
+        # and the code of the same window with every position behind the unit (existence <= 0.5)
+        # holding another window's content, the existences unchanged.
+        window, window_real = input_sequence[idx], is_real_label[idx]
+        behind = (window_real <= 0.5).unsqueeze(-1)
+        if bool(behind.any()) and k > 1:
+            own = F.normalize(self.compress(window, window_real).reshape(k, -1).float(), p=2, dim=-1)
+            swapped = torch.where(behind, window.roll(1, dims=0), window)
+            other = F.normalize(self.compress(swapped, window_real).reshape(k, -1).float(), p=2, dim=-1)
+            out["metric_code_tail_dependence_deg"] = torch.rad2deg(torch.acos((own * other).sum(-1).clamp(-1.0, 1.0))).mean().detach()
         noisy_codes = self.add_noise(codes, torch.full((k,), 0.0025, device=codes.device, dtype=codes.dtype))
         noisy, _ = self.compressed_to_denoised(noisy_codes, zeros)
         owned = is_real_label[idx] > 0.5
@@ -1513,6 +1553,27 @@ class ZonkeyLayer(nn.Module):
         # directions than along random ones (word acc 0.65 vs 0.98 at 1 deg).
         child_sequence, child_real = lower.compressed_to_denoised(predicted.detach(), t0, self_cond=None, time_token=ar_token)
 
+        # Sampler term (Config.AR_SAMPLER_WEIGHT, from_ar only): the level below as the sampling
+        # head of this level's AR pass. Its denoiser reads the TRUE child code at a noise level of
+        # its own schedule (the FM pass's distribution, pure noise included) with the prediction
+        # as its self-condition, and is scored on the true child like any decode. One pass with
+        # the gradient on both sides: the level below learns to denoise given a prediction (what
+        # its sampler does at generation, started from noise: generate(condition=...)), and this
+        # level learns to predict what makes the true child easy to denoise. Every sampled slot
+        # counts, right pick or not: the prediction sits in the self-condition slot as a hint and
+        # the code slot holds the true child, so no text's code is read as another's.
+        sampler_sequence = sampler_real = sampler_u = plain_sequence = sampler_loss = None
+        if from_ar and ar_token is not None and float(self._level_setting("AR_SAMPLER_WEIGHT", 0.0) or 0.0) > 0:
+            with torch.no_grad():
+                sampler_u = torch.rand(num_samples, device=predicted.device, dtype=predicted.dtype) ** Config.T_FM_EXPONENT
+                sampler_t = lower.u_to_t(sampler_u)
+                noisy_target = lower.add_noise(target, sampler_t)
+                if self.diagnostics_this_step:
+                    # The same noisy states decoded without the prediction: what the hint adds.
+                    plain_sequence, _ = lower.compressed_to_denoised(noisy_target, sampler_t, self_cond=None)
+            sampler_sequence, sampler_real = lower.compressed_to_denoised(
+                noisy_target, sampler_t, self_cond=predicted, time_token=ar_token)
+
         # Content weight: the teacher's existence on the positions generation keeps.
         keep = (teacher_real > 0.1).to(teacher_real.dtype)
         content_weight = teacher_real * keep
@@ -1527,7 +1588,24 @@ class ZonkeyLayer(nn.Module):
                 teacher_ids, child_sequence, content_weight, lower.previous_layer, detach_table=True,
                 sample_weight=right_pick)
             sequence_loss = sequence_loss + child_loss
+            if sampler_sequence is not None:
+                sampler_loss, _ = calculate_token_loss(
+                    teacher_ids, sampler_sequence, content_weight, lower.previous_layer, detach_table=True)
             with torch.no_grad():
+                if sampler_sequence is not None:
+                    # Characters the conditioned denoise gets right, over all sampled noise levels
+                    # and on the states that are mostly noise (schedule position >= 0.75), where
+                    # the text can only come from the prediction; "_plain" is the same states
+                    # decoded without the prediction.
+                    kept_s = keep.bool()
+                    noisy_rows = (sampler_u >= 0.75)[:, None] & kept_s
+                    s_hit = (F.normalize(sampler_sequence.detach(), p=2, dim=-1) @ table.t()).argmax(-1) == teacher_ids
+                    metrics["metric_ar_sampler_char_acc"] = ((s_hit & kept_s).sum() / kept_s.sum().clamp_min(1)).float().detach()
+                    if bool(noisy_rows.any()):
+                        metrics["metric_ar_sampler_char_acc_noise"] = ((s_hit & noisy_rows).sum() / noisy_rows.sum()).float().detach()
+                        if plain_sequence is not None:
+                            p_hit = (F.normalize(plain_sequence, p=2, dim=-1) @ table.t()).argmax(-1) == teacher_ids
+                            metrics["metric_ar_sampler_char_acc_noise_plain"] = ((p_hit & noisy_rows).sum() / noisy_rows.sum()).float().detach()
                 progress_sequence = (
                     calculate_token_loss(teacher_ids, student_sequence.detach(), content_weight,
                                          lower.previous_layer, detach_table=True)[0]
@@ -1579,9 +1657,24 @@ class ZonkeyLayer(nn.Module):
                 teacher_sequence = lower.as_children(teacher_sequence)
                 content_weight = content_weight[:, ::lower.k]
                 teacher_real, student_real, child_real = teacher_real[:, ::lower.k], student_real[:, ::lower.k], child_real[:, ::lower.k]
+                if sampler_sequence is not None:
+                    sampler_sequence, sampler_real = lower.as_children(sampler_sequence), sampler_real[:, ::lower.k]
+                    if plain_sequence is not None:
+                        plain_sequence = lower.as_children(plain_sequence)
             sequence_loss = (self._interface_vocab_ce(lower, student_sequence, teacher_sequence, content_weight, p)
                              + self._interface_vocab_ce(lower, child_sequence, teacher_sequence, content_weight, right_pick))
+            if sampler_sequence is not None:
+                sampler_loss = self._interface_vocab_ce(lower, sampler_sequence, teacher_sequence, content_weight, torch.ones_like(p))
             with torch.no_grad():
+                if sampler_sequence is not None:
+                    noisy_w = content_weight * (sampler_u >= 0.75)[:, None].to(content_weight.dtype)
+                    s_cos = F.cosine_similarity(sampler_sequence.detach(), teacher_sequence, dim=-1)
+                    metrics["metric_ar_sampler_cos"] = ((s_cos * content_weight).sum() / content_weight.sum().clamp_min(Config.EPS)).detach()
+                    if bool((noisy_w > 0).any()):
+                        metrics["metric_ar_sampler_cos_noise"] = ((s_cos * noisy_w).sum() / noisy_w.sum().clamp_min(Config.EPS)).detach()
+                        if plain_sequence is not None:
+                            p_cos = F.cosine_similarity(plain_sequence, teacher_sequence, dim=-1)
+                            metrics["metric_ar_sampler_cos_noise_plain"] = ((p_cos * noisy_w).sum() / noisy_w.sum().clamp_min(Config.EPS)).detach()
                 ones = torch.ones_like(p)
                 progress_sequence = (
                     self._interface_vocab_ce(lower, student_sequence.detach(), teacher_sequence, content_weight, ones)
@@ -1600,6 +1693,9 @@ class ZonkeyLayer(nn.Module):
             return kl[:, 1:].mean(-1)
 
         existence_loss = (existence_kl(student_real) * p).mean() + (existence_kl(child_real) * right_pick).mean()
+        if sampler_loss is not None:
+            # With its gradient: calculate_ar_losses takes it out of the metrics (unweighted).
+            metrics["ar_sampler_loss"] = sampler_loss + existence_kl(sampler_real).mean()
         with torch.no_grad():
             metrics["progress_interface_sequence_loss"] = progress_sequence.detach()
             metrics["progress_interface_existence_loss"] = (
@@ -1795,8 +1891,10 @@ class ZonkeyLayer(nn.Module):
             metrics["metric_ar_copy"] = ((prev_cos > pos.reshape(docs, T)).to(ce.dtype) * hp).sum() / hp.sum().clamp_min(1)
 
         rec_sequence, rec_existence = zero, zero
+        sampler_loss = None
         lower = self.previous_layer
-        if (float(self._level_setting("AR_RECONSTRUCTION_WEIGHT", 0.0) or 0.0) > 0
+        if ((float(self._level_setting("AR_RECONSTRUCTION_WEIGHT", 0.0) or 0.0) > 0
+             or float(self._level_setting("AR_SAMPLER_WEIGHT", 0.0) or 0.0) > 0)
                 and getattr(lower, "ar_time_token", None) is not None):
             rec_sequence, rec_existence, rec_metrics = self.calculate_interface_consistency_loss(
                 pred, children, valid.reshape(docs, T).to(pred.dtype),
@@ -1811,11 +1909,20 @@ class ZonkeyLayer(nn.Module):
             for old, new in renamed.items():
                 if old in rec_metrics:
                     metrics[new] = rec_metrics[old]
+            # Sampler term (AR_SAMPLER_WEIGHT): its loss comes back among the metrics, with its gradient.
+            sampler_loss = rec_metrics.pop("ar_sampler_loss", None)
+            for key, value in rec_metrics.items():
+                if key.startswith("metric_ar_sampler_"):
+                    metrics[key] = value
         # The ramp (Config.AR_SCALE, set by the trainer) is applied here, outside the compiled
         # graph: a value that changes every step must not become a guard of a compiled frame.
         scale = float(getattr(Config, "AR_SCALE", 1.0))
         metrics["metric_ar_loss_unweighted"] = ar_loss.detach()
         metrics["metric_ar_scale"] = ar_loss.detach().new_tensor(scale)
+        if sampler_loss is not None:
+            metrics["metric_ar_sampler_unweighted"] = sampler_loss.detach()
+            # Not a metric: training_forward takes it out and weights it (losses["ar_sampler_loss"]).
+            metrics["ar_sampler_unweighted"] = sampler_loss * scale
         return ar_loss * scale, rec_sequence * scale, rec_existence * scale, metrics
 
     def calculate_mlm_loss(
@@ -2480,6 +2587,11 @@ class ZonkeyLayer(nn.Module):
             if ar_rec_weight > 0:
                 losses["ar_reconstruction_loss"] = ar_rec_sequence * ar_rec_weight
                 losses["ar_existence_loss"] = ar_rec_existence * ar_rec_weight
+            ar_sampler = ar_metrics.pop("ar_sampler_unweighted", None)
+            if ar_sampler is not None:
+                # Config.AR_SAMPLER_WEIGHT: the level below denoises the true child with this
+                # level's prediction as its self-condition (calculate_interface_consistency_loss).
+                losses["ar_sampler_loss"] = ar_sampler * float(self._level_setting("AR_SAMPLER_WEIGHT", 0.0) or 0.0)
             losses.update(ar_metrics)
 
         # loss/progress (PlZonkey): the same sum as loss/total, with the terms whose difficulty
@@ -2666,6 +2778,15 @@ class ZonkeyLayer(nn.Module):
             stitched_docs, total_position_loss, total_sequence_loss = self.stitcher(all_sentence_vectors, is_real_inferred, num_sentences_per_doc, original_position=original_position, original_input_sequences=all_sentence_vectors,all_p_exist_share=all_p_exist_share,all_tokens=all_tokens, assemble=False)
 
         losses["avg_bos_prob"] = bos_per_position.detach()
+        # Share of the child starts behind a window's first position whose boundary probability is
+        # neither near 0 nor near its cap. Under PROBABILISTIC_ATTENTION "expectation" a code holds of the text
+        # behind a boundary what the boundary's probability leaves (1 - p): an undecided boundary
+        # is the one way left to write the next unit into a code.
+        with torch.no_grad():
+            later_starts = all_sentence_bos_probs[:, self.k::self.k]
+            later_real = all_sentence_is_real[:, self.k::self.k] > 0
+            undecided = (later_starts > 0.1) & (later_starts < 0.9) & later_real
+            losses["metric_bos_undecided_share"] = (undecided.sum() / later_real.sum().clamp_min(1)).float().detach()
         target_bos = getattr(Config, "TARGET_BOS_PROB", None)
         target_bos = target_bos[self.level] if target_bos is not None and self.level < len(target_bos) else None
         # Per child (avg_bos_prob counts child starts only); default CV / window length in children.
@@ -2786,9 +2907,20 @@ class ZonkeyLayer(nn.Module):
         existance_cutoff: float = 0.1,
         treat_as_noisy: bool = False,
         use_self_cond: Optional[bool] = None,
+        condition: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # use_self_cond: feed each step's estimate to the next step as the self-condition.
         # None: this level's SAMPLE_SELF_COND (default on); needs Config.USE_SELF_COND.
+        # condition [B, CV, D] (Config.AR_SAMPLER_WEIGHT of the level above): a prediction of the
+        # code by the level above's AR pass. It is the self-condition of EVERY sampler step, with
+        # the AR token on the time embedding, exactly the input the sampler term trains
+        # (calculate_interface_consistency_loss): the sample starts from noise and the
+        # prediction steers it. The final clean decode is the ordinary one.
+        if condition is not None:
+            assert fixed_vectors is None and fixed_compressed_vectors is None, "condition: the sample starts from noise"
+            batch_size = condition.shape[0]
+            condition = condition.reshape(batch_size, Config.COMPRESSION_VECTORS[self.level], Config.D_MODEL[self.level])
+        cond_token = getattr(self, "ar_time_token", None) if condition is not None else None
         device = Config.DEVICE
         d_model = Config.D_MODEL[self.level]
         compression_vectors = Config.COMPRESSION_VECTORS[self.level]
@@ -2853,7 +2985,10 @@ class ZonkeyLayer(nn.Module):
         if num_diffusion_steps <= 0:
             # Single denoiser evaluation at t_start (used to decode a known compressed
             # vector, optionally with a little noise).
-            denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_start)
+            if condition is not None:
+                denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_start, self_cond=condition, time_token=cond_token)
+            else:
+                denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_start)
         else:
             us = torch.linspace(u_start, 0.0, num_diffusion_steps + 1, dtype=torch.float64)
             ts = self.u_to_t(us).to(device=device, dtype=torch.float32)
@@ -2864,7 +2999,11 @@ class ZonkeyLayer(nn.Module):
                 t_cur = ts[step]
                 t_next = ts[step + 1]
                 t_cur_b = t_cur.expand(batch_size)
-                denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_cur_b, self_cond=self_cond)
+                if condition is not None:
+                    denoised, is_real_inferred = self.compressed_to_denoised(
+                        x_t, t_cur_b, self_cond=condition, time_token=cond_token)
+                else:
+                    denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_cur_b, self_cond=self_cond)
                 # Data prediction: re-compress the predicted clean sequence to get x1_hat.
                 x1_hat = self.compress(denoised, is_real_inferred)
                 if feed_estimate:
@@ -2908,7 +3047,7 @@ class ZonkeyLayer(nn.Module):
 
     @torch.no_grad()
     def ar_generate(self, num_children: int, prompt: Optional[torch.Tensor] = None,
-                    feedback: str = "recompress") -> torch.Tensor:
+                    feedback: str = "recompress", sample_steps: Optional[int] = None) -> torch.Tensor:
         """Continue a sequence of child codes with the AR pass (Config.AR_WEIGHT).
 
         prompt: [n, D] child codes of this level (codes of the level below) in document order;
@@ -2920,8 +3059,12 @@ class ZonkeyLayer(nn.Module):
         feedback "recompress": the level below decodes the prediction with its ar_time_token in
         the time slot and compresses that decode again; this code, of the kind the AR pass read
         in training, is appended and returned. "raw": the prediction itself is appended.
+        "sample" (Config.AR_SAMPLER_WEIGHT): the level below draws the child with its own
+        sampler, started from noise with the prediction as the self-condition of every step
+        (generate(condition=...)), in sample_steps steps (None: Config.AR_SAMPLE_STEPS, else
+        that level's SAMPLE_STEPS); the code of the sample's decode is appended.
 
-        Deterministic (no sampling noise yet). Returns the new children [num_children, D]."""
+        "recompress" and "raw" are deterministic. Returns the new children [num_children, D]."""
         assert self.level > 0 and self.k == 1, "the AR pass exists at levels >= 1 with one token per child"
         lower = self.previous_layer
         dev = self.null_self_cond.device
@@ -2944,8 +3087,14 @@ class ZonkeyLayer(nn.Module):
                 seq, real = lower.compressed_to_denoised(low, t0, self_cond=None,
                                                          time_token=getattr(lower, "ar_time_token", None))
                 nxt = self.norm_tokens(lower.compress(seq, real).reshape(1, 1, D))
+            elif feedback == "sample":
+                low = self._reshape_as_lower_compressed(pred.reshape(1, D))
+                steps = sample_steps if sample_steps is not None else getattr(Config, "AR_SAMPLE_STEPS", None)
+                seq, _, real = lower.generate(condition=low, noise_level=1.0,
+                                              num_diffusion_steps=None if steps is None else int(steps))
+                nxt = self.norm_tokens(lower.compress(seq, real).reshape(1, 1, D))
             else:
-                assert feedback == "raw", f"feedback {feedback!r}: expected 'recompress' or 'raw'"
+                assert feedback == "raw", f"feedback {feedback!r}: expected 'recompress', 'sample' or 'raw'"
                 nxt = pred
             ctx = torch.cat([ctx, nxt[0]], dim=0)
             new.append(nxt[0])

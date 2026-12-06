@@ -786,6 +786,14 @@ class PlZonkey(pl.LightningModule):
                                 self.model.ar_generate_sequence_from_level_N(level, num_children=n_new, prompt=kids[:n_prompt])
                                 print(f"AR level {level}: from the start of a document ({n_new} children, no sampling noise): ")
                                 self.model.ar_generate_sequence_from_level_N(level, num_children=n_new, prompt=None)
+                                if float(self.model.layers[level]._level_setting("AR_SAMPLER_WEIGHT", 0.0) or 0.0) > 0:
+                                    # Config.AR_SAMPLER_WEIGHT: each child drawn by the level below's
+                                    # sampler, started from noise with the prediction as its condition.
+                                    print(f"AR level {level}: a SAMPLED continuation of the prompt ({n_new} children, the level below's sampler on each prediction): ")
+                                    self.model.ar_generate_sequence_from_level_N(
+                                        level, num_children=n_new, prompt=kids[:n_prompt], feedback="sample")
+                                    print(f"AR level {level}: SAMPLED from the start of a document ({n_new} children): ")
+                                    self.model.ar_generate_sequence_from_level_N(level, num_children=n_new, prompt=None, feedback="sample")
                         except Exception:
                             import traceback
                             print(f"AR level {level}: the sample print failed:\n{traceback.format_exc()}")
