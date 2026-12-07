@@ -200,9 +200,11 @@ class ZonkeyLayer(nn.Module):
         self.compressor_cls_emd = nn.Parameter(torch.randn(1,Config.COMPRESSION_VECTORS[level],d_model,device=Config.DEVICE),requires_grad=True)
         self.compressor_cls_existence_probs = nn.Parameter(torch.ones(1,Config.COMPRESSION_VECTORS[level],device=Config.DEVICE),requires_grad=False)
 
+        # Config.COMPRESSOR_CONV False: no convolution in front of the Compressor's stack (None).
         # Config.COMPRESSOR_CONV_LEFT_ONLY: see ResidualConv1d.
-        self.local_feature_extractor = ResidualConv1d(
+        self.local_feature_extractor = (ResidualConv1d(
             d_model, kernel_size=3, left_only=bool(getattr(Config, "COMPRESSOR_CONV_LEFT_ONLY", False)))
+            if bool(getattr(Config, "COMPRESSOR_CONV", True)) else None)
 
         self.segment_splitter = SegmentSplitter(
             level=level,
@@ -569,7 +571,8 @@ class ZonkeyLayer(nn.Module):
 
     def compress(self, x: torch.Tensor, existence_probs: torch.Tensor) -> torch.Tensor:
         x0 = x
-        x0 = self.local_feature_extractor(x0)
+        if self.local_feature_extractor is not None:
+            x0 = self.local_feature_extractor(x0)
 
         x0 = torch.cat([self.compressor_cls_emd.expand(x0.shape[0], -1, -1), x0], dim=1)
         existence_probs = torch.cat([self.compressor_cls_existence_probs.expand(x0.shape[0], -1), existence_probs], dim=1)
@@ -1469,6 +1472,12 @@ class ZonkeyLayer(nn.Module):
             swapped = torch.where(behind, window.roll(1, dims=0), window)
             other = F.normalize(self.compress(swapped, window_real).reshape(k, -1).float(), p=2, dim=-1)
             out["metric_code_tail_dependence_deg"] = torch.rad2deg(torch.acos((own * other).sum(-1).clamp(-1.0, 1.0))).mean().detach()
+            # The counterpart: the unit's own positions hold another window's content and the
+            # text behind it stays. Read the two together: a code that moves far with the text
+            # behind and little with its own unit describes what follows, not the unit.
+            swapped = torch.where(behind, window, window.roll(1, dims=0))
+            other = F.normalize(self.compress(swapped, window_real).reshape(k, -1).float(), p=2, dim=-1)
+            out["metric_code_unit_dependence_deg"] = torch.rad2deg(torch.acos((own * other).sum(-1).clamp(-1.0, 1.0))).mean().detach()
         noisy_codes = self.add_noise(codes, torch.full((k,), 0.0025, device=codes.device, dtype=codes.dtype))
         noisy, _ = self.compressed_to_denoised(noisy_codes, zeros)
         owned = is_real_label[idx] > 0.5
@@ -2978,12 +2987,16 @@ class ZonkeyLayer(nn.Module):
         fixed_vectors: Optional[torch.Tensor] = None,
         fixed_compressed_vectors: Optional[torch.Tensor] = None,
         is_real_position: Optional[torch.Tensor] = None,
-        existance_cutoff: float = 0.1,
+        existance_cutoff: Optional[float] = None,
         treat_as_noisy: bool = False,
         use_self_cond: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # use_self_cond: feed each step's estimate to the next step as the self-condition.
         # None: this level's SAMPLE_SELF_COND (default on); needs Config.USE_SELF_COND.
+        # existance_cutoff: the returned mask keeps the positions whose inferred existence is
+        # above it. None: Config.GENERATION_EXISTENCE_CUTOFF.
+        if existance_cutoff is None:
+            existance_cutoff = float(getattr(Config, "GENERATION_EXISTENCE_CUTOFF", 0.1))
         device = Config.DEVICE
         d_model = Config.D_MODEL[self.level]
         compression_vectors = Config.COMPRESSION_VECTORS[self.level]

@@ -454,6 +454,8 @@ class PlZonkey(pl.LightningModule):
                 group["lr"] = group["base_lr"] * factor
         print(f"LR schedule: {getattr(Config, 'LR_SCHEDULE', 'cosine')}, schedule step {self._schedule_step()}, "
               f"factor {factor:.4f}, horizon {Config.LR_DECAY_STEPS}, floor {Config.MIN_LR_RATIO}")
+        if int(getattr(Config, "SAMPLE_METRIC_SAMPLES", 0) or 0) > 0 and self._is_rank_zero():
+            self._word_list()      # read or built now: a missing word list shows at the start, not at the first print
 
     def _lr_factor(self):
         """LR multiplier for both optimizer groups (Muon and Adam keep their own base LR).
@@ -723,27 +725,30 @@ class PlZonkey(pl.LightningModule):
                     print("is_real_inferred text 2: ",[int(10000*x)/10000 for x in is_real_inferred_final2[0][0:Config.MAX_SEQ_LENGTHS[0]].tolist()])
 
                     # Generate samples from all levels
+                    sample_metrics = {}
+                    n_metric_samples = int(getattr(Config, "SAMPLE_METRIC_SAMPLES", 0) or 0)
+                    n_metric_docs = int(getattr(Config, "SAMPLE_METRIC_DOCS", 0) or 0)
                     for level in range(len(leveled_compressed)):
                         if level > 0:
                             print(f"decompressing CLEAN from level {level} (all levels @t=0): ")
                             self.model.generate_sequence_from_level_N(
                                 level, num_diffusion_steps=0,
                                 fixed_compressed_vectors=leveled_compressed[level][0][0:1],
-                                noise_level=0.0, existance_cutoff=0.1,
+                                noise_level=0.0,
                                 lower_diffusion_steps=0, lower_t=0.0,
                                 print_children=True)
                         else:
                             print(f"decompressing CLEAN from level {level}: ")
                             self.model.generate_sequence_from_level_N(
                                 level, fixed_compressed_vectors=leveled_compressed[level][0][0:1],
-                                noise_level=0.0, existance_cutoff=0.1)
+                                noise_level=0.0)
 
                         if len(leveled_compressed[level]) > 1 and level > 0:
                             print(f"decompressing CLEAN from level {level} s2: ")
                             self.model.generate_sequence_from_level_N(
                                 level, num_diffusion_steps=0,
                                 fixed_compressed_vectors=leveled_compressed[level][0][1:2],
-                                noise_level=0.0, existance_cutoff=0.1,
+                                noise_level=0.0,
                                 lower_diffusion_steps=0, lower_t=0.0)
 
                         print(f"decompressing from level {level} with {Config.NOISE_LAST_STEP_SIZE[level]} noise: ")
@@ -753,20 +758,35 @@ class PlZonkey(pl.LightningModule):
                         _one_vec = leveled_compressed[level][0][0:1].view(1, _cv, -1)
                         self.model.generate_sequence_from_level_N(
                             level, fixed_compressed_vectors=_one_vec.view(1, -1),
-                            noise_level=Config.NOISE_LAST_STEP_SIZE[level], existance_cutoff=0.1,
-                            lower_t=0.0)
+                            noise_level=Config.NOISE_LAST_STEP_SIZE[level], lower_t=0.0)
                         print(f"random seq from level {level}: ")
-                        # None: this level's SAMPLE_STEPS and SAMPLER (see default_config).
-                        self.model.generate_sequence_from_level_N(
-                            level, num_diffusion_steps=None, noise_level=1.0,
-                            existance_cutoff=0.1, lower_t=0.0)
+                        if n_metric_samples > 0:
+                            # Config.SAMPLE_METRIC_SAMPLES: that many samples in one batch, by the
+                            # same sampler; the first is shown, all are scored.
+                            try:
+                                self._generation_metrics(level, n_metric_samples, sample_metrics)
+                            except Exception:
+                                import traceback
+                                print(f"level {level}: the samples' measurement failed:\n{traceback.format_exc()}")
+                        else:
+                            # None: this level's SAMPLE_STEPS and SAMPLER (see default_config).
+                            self.model.generate_sequence_from_level_N(
+                                level, num_diffusion_steps=None, noise_level=1.0, lower_t=0.0)
                         if Config.USE_SELF_COND:
                             # The same sampler with the null self-condition at every step: the
                             # gap to the line above shows what self-conditioning does to samples.
                             print(f"random seq from level {level} (no self-cond): ")
                             self.model.generate_sequence_from_level_N(
                                 level, num_diffusion_steps=None, noise_level=1.0,
-                                existance_cutoff=0.1, lower_t=0.0, use_self_cond=False)
+                                lower_t=0.0, use_self_cond=False)
+
+                    # Config.SAMPLE_METRIC_DOCS: documents rebuilt from each level's codes.
+                    if n_metric_docs > 0:
+                        try:
+                            self._reconstruction_metrics(batch, leveled_compressed, n_metric_docs, sample_metrics)
+                        except Exception:
+                            import traceback
+                            print(f"the rebuilt documents' measurement failed:\n{traceback.format_exc()}")
 
                     # AR pass (Config.AR_WEIGHT): continue the start of the batch's first document.
                     # A failure here is printed, not raised: a sample print must not end a run.
@@ -801,6 +821,65 @@ class PlZonkey(pl.LightningModule):
                         if _captured.strip():
                             # At the scalars' step (global_step + the resume offset), not global_step.
                             self.tb_writer.add_text("samples/generated", _captured, self._schedule_step())
+                    if self.tb_writer is not None:
+                        for _name, _value in sample_metrics.items():
+                            self.tb_writer.add_scalar(f"samples/{_name}", float(_value), self._schedule_step())
+
+    def _word_list(self):
+        """The word list of utils/evaluation.py for the word rates of the sample prints (built once
+        from 20k training documents and cached on disk). None when it cannot be had: the rates
+        are then left out."""
+        if not hasattr(self, "_eval_vocab"):
+            try:
+                from utils.evaluation import load_vocab
+                self._eval_vocab = load_vocab()
+            except Exception:
+                import traceback
+                print(f"no word list for the word rates of the sample prints:\n{traceback.format_exc()}")
+                self._eval_vocab = None
+        return self._eval_vocab
+
+    def _generation_metrics(self, level, n, out):
+        """Config.SAMPLE_METRIC_SAMPLES: n samples of `level` from noise in one batch
+        (utils.evaluation.sample_ids: the level's SAMPLER and SAMPLE_STEPS, the levels below at
+        t=0). Prints the first as the single sample it replaces, then the numbers and two more
+        samples; the word rates and the mean length go into out."""
+        from utils.evaluation import sample_ids, word_stats
+        texts = [self.model.token_ids_to_text(ids) for ids in sample_ids(self.model, level, n)]
+        print(texts[0][:100])
+        out[f"gen_L{level}_chars"] = sum(len(t) for t in texts) / len(texts)
+        line = f"  {len(texts)} samples of level {level}: mean length {out[f'gen_L{level}_chars']:.1f} characters"
+        vocab = self._word_list()
+        if vocab is not None:
+            rate, rate_long, words = word_stats(texts, vocab)
+            if words > 0:
+                out[f"gen_L{level}_word_rate"], out[f"gen_L{level}_word_rate_long"] = rate, rate_long
+                line += f", real words {rate:.3f} (of 4 letters or more: {rate_long:.3f}), {words} words"
+        print(line)
+        for text in texts[1:3]:
+            print("  " + text[:100])
+
+    def _reconstruction_metrics(self, batch, leveled_compressed, n_docs, out):
+        """Config.SAMPLE_METRIC_DOCS: the first n_docs documents of the batch rebuilt from all
+        their codes of each level, every level decoding at t=0, against the text those codes own
+        (utils.evaluation.document_char_accuracy). The mean per level goes into out."""
+        from utils.evaluation import document_char_accuracy
+        texts = batch["full_texts"]
+        for level, layer in enumerate(self.model.layers):
+            codes, spans = leveled_compressed[level], layer._last_packed_spans
+            scores = []
+            for d in range(min(n_docs, codes.shape[0])):
+                units = int((codes[d].abs().sum(-1) > 0).sum().item())
+                if units == 0:
+                    continue
+                first, last = int(spans[d, 0, 0].item()), int(spans[d, units - 1, 1].item())
+                score = document_char_accuracy(self.model, level, codes[d, :units], texts[d, first:last])
+                if score is not None:
+                    scores.append(score)
+            if scores:
+                out[f"recon_L{level}_char_acc"] = sum(scores) / len(scores)
+                print(f"{len(scores)} documents rebuilt from their level {level} codes: "
+                      f"{out[f'recon_L{level}_char_acc']:.4f} of the characters right")
 
     def configure_optimizers(self):
         if Config.USE_MUON:
@@ -994,7 +1073,7 @@ class Zonkey(nn.Module):
         
     def generate_sequence_from_level_N(
         self, N, num_diffusion_steps=0, fixed_compressed_vectors=None,
-        noise_level=0.0, existance_cutoff=0.1, lower_diffusion_steps=0,
+        noise_level=0.0, existance_cutoff=None, lower_diffusion_steps=0,
         lower_t=None, print_children=False, use_self_cond=None,
     ):
         #get initial sequence, 
@@ -1032,7 +1111,7 @@ class Zonkey(nn.Module):
         return doc
 
     @torch.no_grad()
-    def ar_generate_sequence_from_level_N(self, N, num_children=24, prompt=None, existance_cutoff=0.1,
+    def ar_generate_sequence_from_level_N(self, N, num_children=24, prompt=None, existance_cutoff=None,
                                           feedback="raw", max_chars=400):
         """Text from level N's AR pass (Config.AR_WEIGHT): continue `prompt` ([n, D] child codes
         of level N in document order; None starts a document) by num_children children

@@ -270,14 +270,21 @@ class Config:
     # how much of the next unit a code holds, and the masked prediction sees past a unit's end
     # only by that much too.
     # level_k/metric_code_tail_dependence_deg logs what a code still takes from behind its unit
-    # (the angle it moves when those positions hold another window's content), and
-    # level_k/metric_bos_undecided_share the boundaries that still let text through (probability
-    # between 0.1 and 0.9).
+    # (the angle it moves when those positions hold another window's content),
+    # level_k/metric_code_unit_dependence_deg what it takes from the unit itself (the same with
+    # the unit's own positions swapped), and level_k/metric_bos_undecided_share the boundaries
+    # that still let text through (probability between 0.1 and 0.9).
     PROBABILISTIC_ATTENTION = "bias"
     # The Compressor's convolution (kernel 3) reads positions i-2, i-1, i, not i-1, i, i+1: the
     # centred kernel mixes the first position behind a unit into its last one at full weight
     # (at levels >= 1 that is the whole next child). Same weights and shapes.
     COMPRESSOR_CONV_LEFT_ONLY = False
+    # The Compressor's convolution (kernel 3, residual) in front of its stack. False: the stack
+    # reads [CLS; inputs] directly, as it already does in its masked-prediction role
+    # (calculate_mlm_loss with use_compressor), and positions mix only in the attention, which
+    # weighs a position by its existence; the convolution does not. Its parameters are not built
+    # then, so a checkpoint trained with the convolution does not load without it.
+    COMPRESSOR_CONV = True
     # A soft band [p_lo, p_hi] for the Splitter's boundary logits z (sigmoid(z) before MAX_BOS_PROB's
     # scale); None = off. Outside the band the sigmoid saturates and the boundary cannot move any more.
     # Penalty per decided position for an excess e beyond the band's edge: w * e^2 within
@@ -423,6 +430,23 @@ class Config:
     # renoise only: re-noise to SAMPLE_RENOISE_SCALE * t_next (label t_next); < 1 is a lower
     # sampling temperature. 2.09M L1: 0.84/0.73 at 1.0, 0.91/0.85 at 0.8 (100 steps).
     SAMPLE_RENOISE_SCALE = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    # Generation and sample prints: a decoded window keeps the positions whose inferred existence
+    # is above this (ZonkeyLayer.generate, for every caller that passes no cut of its own). 0.1
+    # (every run so far) also keeps what lies behind a boundary to which the decoding head gives
+    # less than 0.9; 0.5 keeps a position only when it more likely than not belongs to the unit.
+    # No loss reads it.
+    GENERATION_EXISTENCE_CUTOFF = 0.1
+    # Logged at every sample print (PRINT_EVERY_N_STEPS, rank 0, EMA weights); 0 = off.
+    # SAMPLE_METRIC_DOCS: this many of the batch's documents are rebuilt from the codes of each
+    # level, every level decoding at t=0, and compared with the text those codes own:
+    # samples/recon_L{l}_char_acc = 1 - edit distance / length. Unlike the per-unit losses it does
+    # not get easier when units get shorter, so it compares runs at different compression.
+    # SAMPLE_METRIC_SAMPLES: this many samples from noise per level (its SAMPLER and SAMPLE_STEPS),
+    # decoded down to text: samples/gen_L{l}_word_rate and _word_rate_long (utils/evaluation.py:
+    # the share of the words that are real words; real text scores about 0.93 / 0.90) and
+    # samples/gen_L{l}_chars, their mean length. The "random seq" print then shows the first of them.
+    SAMPLE_METRIC_DOCS = 0
+    SAMPLE_METRIC_SAMPLES = 0
 
     # Compile each level's compressor, decompressor and denoiser in place (PlZonkey), so
     # they also run compiled inside the checkpointed denoise passes, which execute outside
