@@ -1033,7 +1033,7 @@ class Zonkey(nn.Module):
 
     @torch.no_grad()
     def ar_generate_sequence_from_level_N(self, N, num_children=24, prompt=None, existance_cutoff=0.1,
-                                          feedback="recompress", max_chars=400):
+                                          feedback="raw", max_chars=400):
         """Text from level N's AR pass (Config.AR_WEIGHT): continue `prompt` ([n, D] child codes
         of level N in document order; None starts a document) by num_children children
         (ZonkeyLayer.ar_generate), then decode the new children down to characters the ordinary
