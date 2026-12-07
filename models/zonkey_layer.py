@@ -3136,6 +3136,17 @@ class ZonkeyLayer(nn.Module):
             x = torch.cat([prefix, ctx.unsqueeze(0)], dim=1)
             existence = torch.ones(1, x.shape[1], device=dev, dtype=x.dtype)
             pred = self.norm_tokens(self.denoiser(x, existence, causal=True)[:, -1:, :])     # [1, 1, D]
+            # What the next step reads. Open design point: neither mode gives it both things.
+            #   "raw": the head's own vector. It keeps what the vector says about the units that
+            #   follow, but the unit itself stays the blend the head produced: nothing commits
+            #   it to one word.
+            #   "recompress": the code of the text the level below decoded. The word is
+            #   committed, but that text was compressed with nothing behind it, so what the
+            #   head's vector said about the following units is gone.
+            # A way to have both, not built: give a code's vectors fixed roles in the Compressor
+            # (one part reads the unit only, the other also what follows it). The unit part can
+            # then be replaced by compress(decode(prediction)), which is exactly the unit part
+            # of a real code of that text, and the other part passed on as predicted.
             if feedback == "recompress":
                 low = self._reshape_as_lower_compressed(pred.reshape(1, D))
                 if getattr(lower, "ar_time_token", None) is not None:
