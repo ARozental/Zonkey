@@ -429,6 +429,12 @@ class Config:
     SAMPLE_STEPS = [30, 100]
     # renoise only: re-noise to SAMPLE_RENOISE_SCALE * t_next (label t_next); < 1 is a lower
     # sampling temperature. 2.09M L1: 0.84/0.73 at 1.0, 0.91/0.85 at 0.8 (100 steps).
+    # WARNING: moving this below 1 risks collapsed samples, already at 0.8. Three-level run
+    # without the AR pass, step 60,000, level 1, trained weights, 400 steps (2026-12-09): at 0.8,
+    # 37 of 96 samples were one string and the mean length was 15 characters (real units: about
+    # 31); at 1.0, 64 of 64 were distinct with mean length 26. A good share of real words does
+    # not rule collapse out (collapsed samples are common real phrases): before lowering this,
+    # check the samples' lengths and how many are distinct.
     SAMPLE_RENOISE_SCALE = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
     # Generation and sample prints: a decoded window keeps the positions whose inferred existence
     # is above this (ZonkeyLayer.generate, for every caller that passes no cut of its own). 0.1

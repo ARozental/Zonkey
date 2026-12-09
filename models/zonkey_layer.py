@@ -3086,7 +3086,9 @@ class ZonkeyLayer(nn.Module):
                     # so the sampler never leaves the states the model was trained on.
                     if float(t_next) > 0:
                         # SAMPLE_RENOISE_SCALE < 1 re-noises less than the label says (a lower
-                        # sampling temperature); 1 is the trained state.
+                        # sampling temperature); 1 is the trained state. Below 1 the samples can
+                        # collapse onto a few common units, already at 0.8 (measured; see the
+                        # warning at SAMPLE_RENOISE_SCALE in configs/default_config.py).
                         scale = float(self._level_setting("SAMPLE_RENOISE_SCALE", 1.0))
                         x_t = self.add_noise(x1_hat, (t_next * scale).expand(batch_size))
                     else:
