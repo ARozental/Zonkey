@@ -105,6 +105,7 @@ def test_fork_config_changes_only_intended_keys():
     assert changed == {
         "LR_DECAY_STEPS": (125000, 250000),
         "MAX_STEPS": (200000, 250000),
+        "COMPRESSION_PENALTY": ([0.5, 0.5, 0.4], [0.5, 0.4, 0.4]),
         "DIRTY_RECONSTRUCTION_WEIGHT": ([2.0, 2.0, 2.0], [2.0, 6.0, 6.0]),
         "SAMPLE_STEPS": ([30, 400, 400], [30, 150, 150]),
         "SAMPLE_RENOISE_SCALE": ([1.0, 0.8, 0.8], [1.0, 1.0, 1.0]),
