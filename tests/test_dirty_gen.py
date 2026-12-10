@@ -173,7 +173,9 @@ def test_dirty_flow_gate_and_compressor_freeze():
         pos = torch.stack([torch.zeros(B, L, dtype=torch.long),
                            torch.arange(L).unsqueeze(0).expand(B, L)], dim=-1)
 
-        # 1. Ungated vs gated flow loss + compressor freeze
+        # 1. Ungated vs gated flow loss + compressor freeze (including stack_layers checkpointing)
+        Config.USE_GRADIENT_CHECKPOINTING = True
+        Config.GRADIENT_CHECKPOINT_SCOPE = "stack_layers"
         Config.FLOW_FREEZE_COMPRESSOR = False
         torch.manual_seed(50)
         _, losses_ungated, _ = layer._denoise_and_reconstruct(
@@ -184,10 +186,27 @@ def test_dirty_flow_gate_and_compressor_freeze():
         m.zero_grad(set_to_none=True)
         losses_ungated["flow_velocity_loss"].backward()
         comp_grad_unfrozen = sum(p.grad.abs().sum().item() for p in layer.compressor.parameters() if p.grad is not None)
-        den_grad_unfrozen = sum(p.grad.abs().sum().item() for p in layer.denoiser.parameters() if p.grad is not None)
-        assert comp_grad_unfrozen > 0 and den_grad_unfrozen > 0
+        den_grads_ref = {n: p.grad.clone() for n, p in layer.denoiser.named_parameters() if p.grad is not None}
+        assert comp_grad_unfrozen > 0 and len(den_grads_ref) > 0
 
+        # Exact denoiser gradient match when flow_mid_weight=None and FLOW_FREEZE_COMPRESSOR=True
         Config.FLOW_FREEZE_COMPRESSOR = True
+        torch.manual_seed(50)
+        _, losses_frozen_same, _ = layer._denoise_and_reconstruct(
+            codes, seq, bos, t_dirty, share, original_position=pos, clean=False,
+            x0_target=x0_tgt, compute_flow_loss=True, detach_targets=True,
+            gate_codes=x0_tgt, gate_ids=ids, flow_mid_weight=None,
+        )
+        assert torch.allclose(losses_frozen_same["flow_velocity_loss"].detach(),
+                              losses_ungated["flow_velocity_loss"].detach(), atol=1e-6)
+        m.zero_grad(set_to_none=True)
+        losses_frozen_same["flow_velocity_loss"].backward()
+        assert sum(p.grad.abs().sum().item() for p in layer.compressor.parameters() if p.grad is not None) == 0.0
+        assert (layer.compressor_cls_emd.grad is None or layer.compressor_cls_emd.grad.abs().sum().item() == 0.0)
+        for n, g_ref in den_grads_ref.items():
+            g_cur = dict(layer.denoiser.named_parameters())[n].grad
+            assert torch.allclose(g_cur, g_ref, atol=1e-5), f"denoiser grad mismatch on {n}"
+
         torch.manual_seed(50)
         _, losses_gated, _ = layer._denoise_and_reconstruct(
             codes, seq, bos, t_dirty, share, original_position=pos, clean=False,

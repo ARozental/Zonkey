@@ -1104,14 +1104,24 @@ class ZonkeyLayer(nn.Module):
             is_real_label = self.bos_probs_to_inferred_real_position(all_sentence_bos_probs)
 
         # The data-prediction estimate x1_hat = compress(denoised) is needed by the flow loss
-        # (with gradient) and by the identifiability gate (without). FLOW_FREEZE_COMPRESSOR freezes
-        # self.compressor's weights here so flow gradients reach denoised without moving the codes.
-        if compute_flow_loss:
-            if detach_targets and bool(getattr(Config, "FLOW_FREEZE_COMPRESSOR", False)):
-                with _frozen_parameters(self.compressor):
-                    x1_hat = self.compress(denoised, is_real_inferred)
-            else:
-                x1_hat = self.compress(denoised, is_real_inferred)
+        # (with gradient) and by the identifiability gate (without). FLOW_FREEZE_COMPRESSOR routes
+        # the flow gradient into (denoised, is_real_inferred) via _frozen_compressor_flow without
+        # _frozen_parameters(self.compressor), keeping stack_layers gradient checkpointing active
+        # and freeing compress()'s activations immediately during forward.
+        freeze_flow_comp = compute_flow_loss and detach_targets and bool(getattr(Config, "FLOW_FREEZE_COMPRESSOR", False))
+        need_ident = ((not clean) and gate_codes is not None and gate_ids is not None
+                      and bool(getattr(Config, "IDENTIFIABILITY_GATE", False)))
+        precomputed_flow = None
+        if freeze_flow_comp:
+            flow_target_early = compressed if x0_target is None else x0_target
+            precomputed_flow, identifiable = self._frozen_compressor_flow(
+                denoised, is_real_inferred, noisy_compressed, flow_target_early,
+                flow_mid_weight=flow_mid_weight,
+                need_identifiable=need_ident, gate_codes=gate_codes, gate_ids=gate_ids,
+            )
+            x1_hat = None
+        elif compute_flow_loss:
+            x1_hat = self.compress(denoised, is_real_inferred)
         else:
             x1_hat = None
 
@@ -1127,11 +1137,13 @@ class ZonkeyLayer(nn.Module):
         # more samples as the model improves, which raises the gated loss) and without the
         # extra negatives (they get harder as the model improves): (1-t)^p only.
         progress_weight = sample_weight
-        identifiable = None
-        if (not clean) and gate_codes is not None and gate_ids is not None and getattr(Config, "IDENTIFIABILITY_GATE", False):
-            with torch.no_grad():
-                estimate = x1_hat.detach() if x1_hat is not None else self.compress(denoised.detach(), is_real_inferred.detach())
-                identifiable = self._identifiability(estimate, gate_codes, gate_ids)
+        if not freeze_flow_comp:
+            identifiable = None
+            if need_ident:
+                with torch.no_grad():
+                    estimate = x1_hat.detach() if x1_hat is not None else self.compress(denoised.detach(), is_real_inferred.detach())
+                    identifiable = self._identifiability(estimate, gate_codes, gate_ids)
+        if identifiable is not None:
             sample_weight = identifiable if sample_weight is None else sample_weight * identifiable
 
         # The losses compare whole children: at k > 1 a child is k tokens (the stacks and
@@ -1263,22 +1275,28 @@ class ZonkeyLayer(nn.Module):
         # ||Δv||² = ||Δlog||² / t², so any residual x0 error explodes as t→0 and
         # starves the high-t direction generation actually starts from.
         if compute_flow_loss:
-            flow_target = compressed if x0_target is None else x0_target
-            B = x1_hat.shape[0]
-            x_t_flat = F.normalize(noisy_compressed.reshape(B, -1), p=2, dim=-1)
-            pred_flat = F.normalize(x1_hat.reshape(B, -1), p=2, dim=-1)
-            target_flat = F.normalize(flow_target.reshape(B, -1), p=2, dim=-1)
-            predicted_disp = self._sphere_log_map(x_t_flat, pred_flat)
-            target_disp = self._sphere_log_map(x_t_flat, target_flat)
-            per_sample_flow = (predicted_disp - target_disp).pow(2).sum(-1)
-            if flow_mid_weight is not None:
-                flow_w_vec = flow_mid_weight.reshape(B).to(per_sample_flow.dtype)
-                if identifiable is not None:
-                    flow_w_vec = flow_w_vec * identifiable.reshape(B).to(per_sample_flow.dtype)
-                losses["flow_velocity_loss"] = (per_sample_flow * flow_w_vec).mean()
-                losses["progress_flow_velocity_loss"] = per_sample_flow.detach().mean()
+            if precomputed_flow is not None:
+                flow_loss_val, progress_flow_val = precomputed_flow
+                losses["flow_velocity_loss"] = flow_loss_val
+                if progress_flow_val is not None:
+                    losses["progress_flow_velocity_loss"] = progress_flow_val
             else:
-                losses["flow_velocity_loss"] = per_sample_flow.mean()
+                flow_target = compressed if x0_target is None else x0_target
+                B = x1_hat.shape[0]
+                x_t_flat = F.normalize(noisy_compressed.reshape(B, -1), p=2, dim=-1)
+                pred_flat = F.normalize(x1_hat.reshape(B, -1), p=2, dim=-1)
+                target_flat = F.normalize(flow_target.reshape(B, -1), p=2, dim=-1)
+                predicted_disp = self._sphere_log_map(x_t_flat, pred_flat)
+                target_disp = self._sphere_log_map(x_t_flat, target_flat)
+                per_sample_flow = (predicted_disp - target_disp).pow(2).sum(-1)
+                if flow_mid_weight is not None:
+                    flow_w_vec = flow_mid_weight.reshape(B).to(per_sample_flow.dtype)
+                    if identifiable is not None:
+                        flow_w_vec = flow_w_vec * identifiable.reshape(B).to(per_sample_flow.dtype)
+                    losses["flow_velocity_loss"] = (per_sample_flow * flow_w_vec).mean()
+                    losses["progress_flow_velocity_loss"] = per_sample_flow.detach().mean()
+                else:
+                    losses["flow_velocity_loss"] = per_sample_flow.mean()
 
         # Stitcher / document-reassembly losses only make sense near the data
         # manifold, so they are computed only on the clean (t~0) structural pass.
@@ -1292,6 +1310,67 @@ class ZonkeyLayer(nn.Module):
                 losses["stitcher_sequence_loss"] = stitcher_sequence_loss * 0.01
 
         return denoised, losses, is_real_inferred
+
+    @torch._dynamo.disable(recursive=False)
+    def _frozen_compressor_flow(
+        self,
+        denoised: torch.Tensor,
+        is_real_inferred: torch.Tensor,
+        noisy_compressed: torch.Tensor,
+        flow_target: torch.Tensor,
+        flow_mid_weight: Optional[torch.Tensor],
+        need_identifiable: bool,
+        gate_codes: Optional[torch.Tensor],
+        gate_ids: Optional[torch.Tensor],
+    ):
+        """Compute flow_velocity_loss through self.compress(denoised, is_real_inferred) without
+        mutating compressor requires_grad (which would disable stack_layers gradient checkpointing)
+        and free compress()'s saved activations immediately via torch.autograd.grad into
+        (denoised, is_real_inferred) only."""
+        grad_on = torch.is_grad_enabled() and (denoised.requires_grad or is_real_inferred.requires_grad)
+        den_leaf = denoised.detach().requires_grad_(grad_on and denoised.requires_grad)
+        isr_leaf = is_real_inferred.detach().requires_grad_(grad_on and is_real_inferred.requires_grad)
+        x1_hat = self.compress(den_leaf, isr_leaf)
+
+        identifiable = None
+        if need_identifiable:
+            with torch.no_grad():
+                identifiable = self._identifiability(x1_hat.detach(), gate_codes, gate_ids)
+
+        B = x1_hat.shape[0]
+        x_t_flat = F.normalize(noisy_compressed.detach().reshape(B, -1), p=2, dim=-1)
+        pred_flat = F.normalize(x1_hat.reshape(B, -1), p=2, dim=-1)
+        target_flat = F.normalize(flow_target.detach().reshape(B, -1), p=2, dim=-1)
+        predicted_disp = self._sphere_log_map(x_t_flat, pred_flat)
+        target_disp = self._sphere_log_map(x_t_flat, target_flat)
+        per_sample_flow = (predicted_disp - target_disp).pow(2).sum(-1)
+        if flow_mid_weight is not None:
+            flow_w_vec = flow_mid_weight.detach().reshape(B).to(per_sample_flow.dtype)
+            if identifiable is not None:
+                flow_w_vec = flow_w_vec * identifiable.reshape(B).to(per_sample_flow.dtype)
+            flow_loss = (per_sample_flow * flow_w_vec).mean()
+            progress_flow = per_sample_flow.detach().mean()
+        else:
+            flow_loss = per_sample_flow.mean()
+            progress_flow = None
+
+        if grad_on:
+            inputs, origs = [], []
+            if den_leaf.requires_grad:
+                inputs.append(den_leaf)
+                origs.append(denoised)
+            if isr_leaf.requires_grad:
+                inputs.append(isr_leaf)
+                origs.append(is_real_inferred)
+            grads = torch.autograd.grad(flow_loss, inputs, allow_unused=True)
+            surrogate = flow_loss.detach()
+            for orig, g in zip(origs, grads):
+                if g is not None:
+                    g_d = g.detach()
+                    surrogate = surrogate + (orig * g_d).sum() - (orig.detach() * g_d).sum()
+            flow_loss = surrogate
+
+        return (flow_loss, progress_flow), identifiable
 
     @torch.no_grad()
     def _identifiability(self, estimate: torch.Tensor, codes: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
