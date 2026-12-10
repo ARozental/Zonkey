@@ -59,12 +59,14 @@ def run_training(args):
         )
         state_dict = checkpoint.get("state_dict", checkpoint)
         model = PlZonkey(writer=tb_writer)
-        # A full (optimizer-state) resume needs the exact same parameters; a checkpoint from
-        # an older architecture falls back to a weights-only resume instead of crashing.
+        # A full (optimizer-state) resume needs the exact same parameters and a loadable or
+        # remappable optimizer group layout; otherwise fall back to a weights-only resume.
         model_keys = set(model.state_dict().keys())
         own_state = model.state_dict()
         same_params = (set(state_dict.keys()) == model_keys
                        and all(tuple(state_dict[k].shape) == tuple(own_state[k].shape) for k in model_keys))
+        if optimizer_compatible and same_params:
+            optimizer_compatible = model.can_load_or_remap_optimizer_state(optimizer_states)
         weights_only = getattr(args, 'load_weights_only', False) or not optimizer_compatible or not same_params
         if weights_only:
             # Only tensors whose name AND shape match are loaded; everything else keeps its init.

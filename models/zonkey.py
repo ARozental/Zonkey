@@ -25,7 +25,14 @@ METRIC_LOSS_KEYS = frozenset({"avg_bos_prob"})
 # level's other terms, the coefficient a term inside the mean has, but do not enter the mean's
 # count, and they are left out of loss/progress. So every other term keeps exactly the weight it
 # has without them, and loss/progress of a run with them is the same sum as in a run without.
-EXTRA_LOSS_PREFIXES = ("ar_", "layer_", "reg_")
+EXTRA_LOSS_PREFIXES = ("ar_", "layer_", "reg_", "dirty_interface_")
+
+ENCODE_PARAM_FRAGMENTS = (
+    ".compressor.",
+    ".compressor_cls_emd",
+    ".local_feature_extractor.",
+    ".segment_splitter.",
+)
 
 
 def _eager_stacks():
@@ -484,8 +491,113 @@ class PlZonkey(pl.LightningModule):
         # Kept for backward compatibility; the schedule lives in _lr_factor.
         return self._lr_factor()
 
+    @staticmethod
+    def _is_encode_param(name: str) -> bool:
+        return name.startswith("token_embedding_layer.") or any(f in name for f in ENCODE_PARAM_FRAGMENTS)
+
+    @staticmethod
+    def _encode_scale_for_level(lvl: int | None) -> float:
+        raw = getattr(Config, "ENCODE_LR_SCALE", None)
+        if raw is None:
+            return 1.0
+        if isinstance(raw, (list, tuple)):
+            if not raw:
+                return 1.0
+            idx = 0 if lvl is None else lvl
+            val = raw[idx] if idx < len(raw) else raw[-1]
+            return 1.0 if val is None else float(val)
+        return float(raw)
+
+    def _collect_muon_layout(self):
+        """Deterministic Muon/Adam parameter split and per-(level, encode) group specs."""
+        hidden_matrix_params = []
+        other_params = []
+        adam_head_names = (
+            "bos_layer.",
+            "classification_head.",
+            "signal_coherence.",
+            "segment_splitter.bos_classifier.proj.",
+            "stitcher.score_linear.",
+            "stitcher.proj.",
+        )
+        level_of = {}
+        encode_of = {}
+        for name, p in self.model.named_parameters():
+            level_of[id(p)] = int(name.split(".")[1]) if name.startswith("layers.") else 0
+            encode_of[id(p)] = self._is_encode_param(name)
+            if p.requires_grad:
+                use_muon = (
+                    p.ndim == 2
+                    and min(p.shape) > 1
+                    and "token_embedding_layer." not in name
+                    and not any(fragment in name for fragment in adam_head_names)
+                )
+                if use_muon:
+                    hidden_matrix_params.append(p)
+                else:
+                    other_params.append(p)
+
+        scales = list(getattr(Config, "LEVEL_LR_SCALE", None) or [])
+        per_level = any(float(s) != 1.0 for s in scales)
+        raw_enc = getattr(Config, "ENCODE_LR_SCALE", None)
+        if isinstance(raw_enc, (list, tuple)):
+            per_encode = any(v is not None and float(v) != 1.0 for v in raw_enc)
+            per_level = per_level or (per_encode and len({self._encode_scale_for_level(i) for i in range(len(self.model.layers))}) > 1)
+        else:
+            per_encode = raw_enc is not None and float(raw_enc) != 1.0
+
+        all_trainable = hidden_matrix_params + other_params
+        lvl_buckets = sorted({level_of[id(p)] for p in all_trainable}) if per_level else [None]
+        enc_buckets = [False, True] if per_encode else [None]
+
+        group_specs = []
+        for lvl in lvl_buckets:
+            lvl_s = float(scales[lvl]) if (per_level and lvl is not None and lvl < len(scales)) else 1.0
+            for enc_flag in enc_buckets:
+                enc_s = self._encode_scale_for_level(lvl) if enc_flag is True else 1.0
+                s = lvl_s * enc_s
+                is_enc = bool(enc_flag)
+                hm = [
+                    p for p in hidden_matrix_params
+                    if (lvl is None or level_of[id(p)] == lvl)
+                    and (enc_flag is None or encode_of[id(p)] == enc_flag)
+                ]
+                ot = [
+                    p for p in other_params
+                    if (lvl is None or level_of[id(p)] == lvl)
+                    and (enc_flag is None or encode_of[id(p)] == enc_flag)
+                ]
+                if hm:
+                    group_specs.append((hm, True, s, is_enc))
+                if ot:
+                    group_specs.append((ot, False, s, is_enc))
+        return hidden_matrix_params, other_params, group_specs
+
+    def can_load_or_remap_optimizer_state(self, optimizer_states) -> bool:
+        """True when saved optimizer_states either match the current param_groups layout directly
+        or come from a canonical 2-group Muon+Adam checkpoint with the exact same parameters."""
+        if not optimizer_states:
+            return False
+        opt_state = optimizer_states[0]
+        old_groups = opt_state.get("param_groups", [])
+        if not Config.USE_MUON:
+            cur_groups = self.configure_optimizers()["optimizer"].param_groups
+            return [len(g.get("params", [])) for g in old_groups] == [len(g["params"]) for g in cur_groups]
+        all_hm, all_ot, group_specs = self._collect_muon_layout()
+        cur_sig = [(len(ps), um) for ps, um, _, _ in group_specs]
+        old_sig = [(len(g.get("params", [])), bool(g.get("use_muon", False))) for g in old_groups]
+        if old_sig == cur_sig:
+            return True
+        return (
+            len(old_groups) == 2
+            and bool(old_groups[0].get("use_muon", False))
+            and not bool(old_groups[1].get("use_muon", False))
+            and len(old_groups[0].get("params", [])) == len(all_hm)
+            and len(old_groups[1].get("params", [])) == len(all_ot)
+        )
+
     def on_load_checkpoint(self, checkpoint):
-        """Validate optimizer compatibility and restore current learning rates."""
+        """Validate optimizer compatibility, remap 2-group -> split-group states if needed, and restore LRs."""
         # Check if optimizer type has changed
         optimizer_states_present = bool(checkpoint.get("optimizer_states"))
         checkpoint_had_muon = False
@@ -505,12 +617,47 @@ class PlZonkey(pl.LightningModule):
         optimizer_layout_changed = checkpoint.get("optimizer_layout_version", 1) != 2
         
         if optimizer_states_present and (
-            checkpoint_had_muon != current_uses_muon or optimizer_layout_changed
+            checkpoint_had_muon != current_uses_muon
+            or optimizer_layout_changed
+            or not self.can_load_or_remap_optimizer_state(checkpoint["optimizer_states"])
         ):
             raise RuntimeError(
                 "Checkpoint optimizer layout is incompatible. Use scripts/run_trainer.py "
                 "with --load_weights_only; run_trainer also selects this automatically."
             )
+
+        # Remap a canonical 2-group [Muon_all, Adam_all] optimizer state into split level/encode
+        # param_groups (e.g. ENCODE_LR_SCALE = 0.1 fork from a 2-group checkpoint) while keeping
+        # every parameter's saved momentum / Adam second-moment buffers intact.
+        if optimizer_states_present and current_uses_muon:
+            opt_state = checkpoint["optimizer_states"][0]
+            old_groups = opt_state.get("param_groups", [])
+            all_hm, all_ot, group_specs = self._collect_muon_layout()
+            cur_sig = [(len(ps), um) for ps, um, _, _ in group_specs]
+            old_sig = [(len(g.get("params", [])), bool(g.get("use_muon", False))) for g in old_groups]
+            if old_sig != cur_sig and len(old_groups) == 2:
+                old_id_of = {}
+                for p, old_pid in zip(all_hm, old_groups[0]["params"]):
+                    old_id_of[id(p)] = old_pid
+                for p, old_pid in zip(all_ot, old_groups[1]["params"]):
+                    old_id_of[id(p)] = old_pid
+                tmpl_opt = self.configure_optimizers()["optimizer"]
+                tmpl_sd = tmpl_opt.state_dict()
+                old_state = opt_state.get("state", {})
+                new_state = {}
+                for (ps, _, _, _), tmpl_g in zip(group_specs, tmpl_sd["param_groups"]):
+                    for p, new_pid in zip(ps, tmpl_g["params"]):
+                        old_pid = old_id_of[id(p)]
+                        if old_pid in old_state:
+                            new_state[new_pid] = old_state[old_pid]
+                        elif str(old_pid) in old_state:
+                            new_state[new_pid] = old_state[str(old_pid)]
+                opt_state["param_groups"] = tmpl_sd["param_groups"]
+                opt_state["state"] = new_state
+            elif old_sig == cur_sig:
+                for group, (_, _, s, is_enc) in zip(old_groups, group_specs):
+                    group["level_lr_scale"] = s
+                    group["is_encode"] = is_enc
 
         # Overwrite the LR baked into the restored optimizer state with the CURRENT
         # config value. PyTorch's optimizer.load_state_dict() replaces param_groups
@@ -632,10 +779,15 @@ class PlZonkey(pl.LightningModule):
             for l, value in enumerate(level_means):
                 if value is not None:
                     self.tb_writer.add_scalar(f"loss/progress_{l}", value, log_step)
-            # Learning rate of each group (Muon group first, as before; Adam group separately).
+            # Learning rate of each group (Muon group first, as before; Adam group separately;
+            # encode groups get an "_encode" suffix when ENCODE_LR_SCALE splits them out).
+            logged_lr_tags = set()
             for group in optimizer.param_groups:
-                tag = "training/learning_rate" if group.get("use_muon", True) else "training/learning_rate_adam"
-                self.tb_writer.add_scalar(tag, group["lr"], log_step)
+                base_tag = "training/learning_rate" if group.get("use_muon", True) else "training/learning_rate_adam"
+                tag = base_tag + ("_encode" if group.get("is_encode", False) else "")
+                if tag not in logged_lr_tags:
+                    self.tb_writer.add_scalar(tag, group["lr"], log_step)
+                    logged_lr_tags.add(tag)
 
         del total_loss, leveled_compressed, leveled_losses
 
@@ -886,61 +1038,24 @@ class PlZonkey(pl.LightningModule):
             # Muon is defined for 2-D hidden matrices. Conv1d kernels are 3-D and the
             # old ndim>=2 test accidentally treated them as batches of tiny matrices.
             # Output/routing heads also need AdamW rather than orthogonalized updates.
-            hidden_matrix_params = []
-            other_params = []
-            adam_head_names = (
-                "bos_layer.",
-                "classification_head.",
-                "signal_coherence.",
-                "segment_splitter.bos_classifier.proj.",
-                "stitcher.score_linear.",
-                "stitcher.proj.",
-            )
-            
-            for name, p in self.model.named_parameters():
-                if p.requires_grad:
-                    use_muon = (
-                        p.ndim == 2
-                        and min(p.shape) > 1
-                        and "token_embedding_layer." not in name
-                        and not any(fragment in name for fragment in adam_head_names)
-                    )
-                    if use_muon:
-                        hidden_matrix_params.append(p)
-                    else:
-                        other_params.append(p)
-            
-            # Create parameter groups for MuonWithAuxAdam.
-            # NOTE: Muon's lr is in spectral-norm units (~0.005-0.05), NOT Adam scale.
-            # base_lr is stored per group; the warmup schedule multiplies it instead of
-            # overwriting every group with the Adam-scale LEARNING_RATE.
-            # LEVEL_LR_SCALE (e.g. [0.3, 0.3, 1.0] for a new level on trained ones): one Muon and
-            # one Adam group per level; all 1 keeps the two groups (and old optimizer states).
-            scales = list(getattr(Config, "LEVEL_LR_SCALE", None) or [])
-            per_level = any(float(s) != 1.0 for s in scales)
-            level_of = {id(p): (int(n.split(".")[1]) if n.startswith("layers.") else 0)
-                        for n, p in self.model.named_parameters()}
-            buckets = sorted({level_of[id(p)] for p in hidden_matrix_params + other_params}) if per_level else [None]
-            param_groups, group_scales = [], []
+            # LEVEL_LR_SCALE and ENCODE_LR_SCALE partition parameters into scaled Muon/Adam
+            # groups; when both are unset / 1.0 this produces the canonical two groups.
+            _, _, group_specs = self._collect_muon_layout()
+            param_groups = []
             neuron_norm = bool(getattr(Config, "MUON_NEURON_NORM", False))
-            for lvl in buckets:
-                s = float(scales[lvl]) if per_level and lvl < len(scales) else 1.0
-                hm = [p for p in hidden_matrix_params if lvl is None or level_of[id(p)] == lvl]
-                ot = [p for p in other_params if lvl is None or level_of[id(p)] == lvl]
-                if hm:
-                    param_groups.append(dict(params=hm, lr=Config.MUON_LR * s,
+            for params_list, use_muon, s, _ in group_specs:
+                if use_muon:
+                    param_groups.append(dict(params=params_list, lr=Config.MUON_LR * s,
                                             momentum=Config.MUON_MOMENTUM,
                                             weight_decay=float(getattr(Config, "MUON_WEIGHT_DECAY", 0.0)),
                                             use_muon=True))
                     if neuron_norm:   # NorMuon (the single-device optimizers know these keys)
                         param_groups[-1].update(neuron_norm=True,
                                                 neuron_beta2=float(getattr(Config, "MUON_NEURON_BETA2", 0.95)))
-                    group_scales.append(s)
-                if ot:
-                    param_groups.append(dict(params=ot, lr=Config.LEARNING_RATE * s,
+                else:
+                    param_groups.append(dict(params=params_list, lr=Config.LEARNING_RATE * s,
                                             eps=Config.EPS, use_muon=False))
-                    group_scales.append(s)
-            
+
             # Several GPUs: training_step averages the gradients over the ranks before the step
             # (_average_gradients), so every rank takes the same single-device step, NorMuon
             # included. muon.MuonWithAuxAdam, which splits the orthogonalization between ranks
@@ -950,18 +1065,55 @@ class PlZonkey(pl.LightningModule):
                 optimizer = FastSingleDeviceMuonWithAuxAdam(param_groups)
             else:
                 optimizer = SingleDeviceMuonWithAuxAdam(param_groups)
-            # Muon's __init__ asserts exact group keys, so base_lr is attached after
-            # construction. The warmup schedule multiplies base_lr per group instead of
-            # overwriting every group with the (Adam-scale) LEARNING_RATE.
-            for group, s in zip(optimizer.param_groups, group_scales):
+            # Muon's __init__ asserts exact group keys, so base_lr / level_lr_scale / is_encode
+            # are attached after construction. The warmup schedule multiplies base_lr per group
+            # instead of overwriting every group with the (Adam-scale) LEARNING_RATE.
+            for group, (_, _, s, is_enc) in zip(optimizer.param_groups, group_specs):
                 group["level_lr_scale"] = s
+                group["is_encode"] = is_enc
                 group["base_lr"] = (Config.MUON_LR if group.get("use_muon") else Config.LEARNING_RATE) * s
         else:
-            # Use standard AdamW for all parameters
-            params = [p for p in self.model.parameters() if p.requires_grad]
-            optimizer = torch.optim.AdamW(params, lr=Config.LEARNING_RATE, eps=Config.EPS)
-            for group in optimizer.param_groups:
-                group["base_lr"] = Config.LEARNING_RATE
+            # Use standard AdamW for all parameters (respecting LEVEL_LR_SCALE / ENCODE_LR_SCALE if set)
+            scales = list(getattr(Config, "LEVEL_LR_SCALE", None) or [])
+            per_level = any(float(s) != 1.0 for s in scales)
+            raw_enc = getattr(Config, "ENCODE_LR_SCALE", None)
+            if isinstance(raw_enc, (list, tuple)):
+                per_encode = any(v is not None and float(v) != 1.0 for v in raw_enc)
+                per_level = per_level or (per_encode and len({self._encode_scale_for_level(i) for i in range(len(self.model.layers))}) > 1)
+            else:
+                per_encode = raw_enc is not None and float(raw_enc) != 1.0
+            if not (per_level or per_encode):
+                params = [p for p in self.model.parameters() if p.requires_grad]
+                optimizer = torch.optim.AdamW(params, lr=Config.LEARNING_RATE, eps=Config.EPS)
+                for group in optimizer.param_groups:
+                    group["level_lr_scale"] = 1.0
+                    group["is_encode"] = False
+                    group["base_lr"] = Config.LEARNING_RATE
+            else:
+                named = [(n, p) for n, p in self.model.named_parameters() if p.requires_grad]
+                level_of = {id(p): (int(n.split(".")[1]) if n.startswith("layers.") else 0) for n, p in named}
+                encode_of = {id(p): self._is_encode_param(n) for n, p in named}
+                lvl_buckets = sorted({level_of[id(p)] for _, p in named}) if per_level else [None]
+                enc_buckets = [False, True] if per_encode else [None]
+                adam_groups, meta = [], []
+                for lvl in lvl_buckets:
+                    lvl_s = float(scales[lvl]) if (per_level and lvl is not None and lvl < len(scales)) else 1.0
+                    for enc_flag in enc_buckets:
+                        enc_s = self._encode_scale_for_level(lvl) if enc_flag is True else 1.0
+                        s = lvl_s * enc_s
+                        ps = [
+                            p for _, p in named
+                            if (lvl is None or level_of[id(p)] == lvl)
+                            and (enc_flag is None or encode_of[id(p)] == enc_flag)
+                        ]
+                        if ps:
+                            adam_groups.append(dict(params=ps, lr=Config.LEARNING_RATE * s))
+                            meta.append((s, bool(enc_flag)))
+                optimizer = torch.optim.AdamW(adam_groups, lr=Config.LEARNING_RATE, eps=Config.EPS)
+                for group, (s, is_enc) in zip(optimizer.param_groups, meta):
+                    group["level_lr_scale"] = s
+                    group["is_encode"] = is_enc
+                    group["base_lr"] = Config.LEARNING_RATE * s
 
         return {"optimizer": optimizer}
 

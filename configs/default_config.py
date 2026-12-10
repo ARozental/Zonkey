@@ -436,6 +436,10 @@ class Config:
     # not rule collapse out (collapsed samples are common real phrases): before lowering this,
     # check the samples' lengths and how many are distinct.
     SAMPLE_RENOISE_SCALE = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    # renoise only, per level (None / 0 = off): once t_cur <= SAMPLE_ODE_BELOW_T, take ODE steps
+    # (which keep the state's own noise) instead of re-noising with fresh O(t) noise. Picks a mode
+    # stochastically at high/mid noise and refines it deterministically at low noise.
+    SAMPLE_ODE_BELOW_T = None
     # Generation and sample prints: a decoded window keeps the positions whose inferred existence
     # is above this (ZonkeyLayer.generate, for every caller that passes no cut of its own). 0.1
     # (every run so far) also keeps what lies behind a boundary to which the decoding head gives
@@ -462,6 +466,12 @@ class Config:
     # Per-level LR multipliers (both optimizer groups), e.g. [0.3, 0.3, 1.0] when a new level is
     # trained on top of trained ones. None: one LR for all levels (and the old optimizer layout).
     LEVEL_LR_SCALE = None
+    # LR multiplier (one number or one per level; None / 1 = off) on the encoding side of each
+    # level (token_embedding_layer at level 0, compressor, compressor_cls_emd,
+    # local_feature_extractor, segment_splitter), while the decoding / generative side (denoiser,
+    # decompressor, draft_queries, time/self-cond embeddings, bos_layer, stitcher) keeps scale 1.
+    # Used in a second phase (e.g. 0.1) so codes and splits hold nearly still under the denoiser.
+    ENCODE_LR_SCALE = None
     # Per-level step until which that level is frozen (only encodes: no losses, no updates), e.g.
     # [20000, 20000, 0]: a new level 2 learns on finished levels 0 and 1 first (they stay intact
     # and steps are cheap), then all levels train together. None: never frozen.
@@ -505,6 +515,23 @@ class Config:
     FM_PASS = True
     DIRTY_TRUE_CODE_PROB = 0.0
     DIRTY_FLOW_LOSS = False
+    # True: weight dirty_flow_velocity_loss per sample by mid_weight * identifiable ((1 - t_mid) *
+    # identifiable on estimate-centered rows, identifiable on true-code-centered rows), matching
+    # dirty_reconstruction_loss so unidentifiable off-path states do not pull low-t estimates
+    # toward the barycenter; loss/progress still reads the ungated flow loss.
+    DIRTY_FLOW_GATE = False
+    # True (with DETACH_GENERATIVE_TARGETS): freeze self.compressor's weights during the
+    # recompression x1_hat = self.compress(denoised) inside flow_velocity_loss; the gradient still
+    # flows through compress into denoised (Denoiser and Decompressor), without moving the codes.
+    FLOW_FREEZE_COMPRESSOR = False
+    # True: pass the clean pass's extra negatives (mined near-miss real child codes and MLM
+    # context guesses) into the dirty pass's reconstruction loss at levels >= 1 as well.
+    DIRTY_EXTRA_NEGATIVES = False
+    # Per level (None / 0 = off): run calculate_interface_consistency_loss on denoised_dirty at
+    # levels >= 1, sampling child slots weighted by (1 - t_dirty)^p * mid_weight * identifiable.
+    # Added via EXTRA_LOSS_PREFIXES ("dirty_interface_") so other terms keep their weight and
+    # loss/progress keeps its fixed-task definition.
+    DIRTY_INTERFACE_WEIGHT = None
     # With DIRTY_TRUE_CODE_PROB > 0: probability that a sample of the merged pass carries the
     # self-condition, drawn independently of whether it is centered on the true code or on the
     # model's estimate. None: the old coupling (self-condition exactly on the estimate-centered

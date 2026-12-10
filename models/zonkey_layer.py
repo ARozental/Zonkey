@@ -1075,6 +1075,8 @@ class ZonkeyLayer(nn.Module):
         extra_negatives: Optional[dict] = None,
         self_cond_keep: Optional[torch.Tensor] = None,
         path_weight: Optional[float] = None,
+        flow_mid_weight: Optional[torch.Tensor] = None,
+        return_identifiable: bool = False,
         ) -> Tuple[torch.Tensor, Optional[dict], torch.Tensor]:
         # Flow-matching corruption: interpolate the clean compressed vector toward
         # noise along the geodesic by fraction `noise_level` (0 = clean, 1 = noise).
@@ -1102,8 +1104,16 @@ class ZonkeyLayer(nn.Module):
             is_real_label = self.bos_probs_to_inferred_real_position(all_sentence_bos_probs)
 
         # The data-prediction estimate x1_hat = compress(denoised) is needed by the flow loss
-        # (with gradient) and by the identifiability gate (without).
-        x1_hat = self.compress(denoised, is_real_inferred) if compute_flow_loss else None
+        # (with gradient) and by the identifiability gate (without). FLOW_FREEZE_COMPRESSOR freezes
+        # self.compressor's weights here so flow gradients reach denoised without moving the codes.
+        if compute_flow_loss:
+            if detach_targets and bool(getattr(Config, "FLOW_FREEZE_COMPRESSOR", False)):
+                with _frozen_parameters(self.compressor):
+                    x1_hat = self.compress(denoised, is_real_inferred)
+            else:
+                x1_hat = self.compress(denoised, is_real_inferred)
+        else:
+            x1_hat = None
 
         # Per-sample (1-t)^p on sequence recon for non-clean passes. Divide-by-existence
         # (not by gated mass) so high t actually shrinks the scalar. BOS is not gated.
@@ -1138,7 +1148,7 @@ class ZonkeyLayer(nn.Module):
         progress = {}
         target_sequence = seq_c.detach() if detach_targets else seq_c
         path_prev = None
-        if path_weight and previous_denoised is not None and extra_negatives is None:
+        if path_weight and previous_denoised is not None:
             path_prev = previous_denoised.detach()
         path_w = float(path_weight) if path_prev is not None else None
         if self.level == 0:
@@ -1188,6 +1198,8 @@ class ZonkeyLayer(nn.Module):
             losses["progress_reconstruction_loss"] = progress["value"]
         if identifiable is not None:
             losses["metric_identifiable"] = identifiable.mean().detach()
+            if return_identifiable:
+                losses["_identifiable"] = identifiable.detach()
         if "path_ce" in progress:
             losses["metric_path_ce"] = progress["path_ce"]
             losses["metric_path_t"] = progress["path_t"]
@@ -1258,7 +1270,15 @@ class ZonkeyLayer(nn.Module):
             target_flat = F.normalize(flow_target.reshape(B, -1), p=2, dim=-1)
             predicted_disp = self._sphere_log_map(x_t_flat, pred_flat)
             target_disp = self._sphere_log_map(x_t_flat, target_flat)
-            losses["flow_velocity_loss"] = (predicted_disp - target_disp).pow(2).sum(-1).mean()
+            per_sample_flow = (predicted_disp - target_disp).pow(2).sum(-1)
+            if flow_mid_weight is not None:
+                flow_w_vec = flow_mid_weight.reshape(B).to(per_sample_flow.dtype)
+                if identifiable is not None:
+                    flow_w_vec = flow_w_vec * identifiable.reshape(B).to(per_sample_flow.dtype)
+                losses["flow_velocity_loss"] = (per_sample_flow * flow_w_vec).mean()
+                losses["progress_flow_velocity_loss"] = per_sample_flow.detach().mean()
+            else:
+                losses["flow_velocity_loss"] = per_sample_flow.mean()
 
         # Stitcher / document-reassembly losses only make sense near the data
         # manifold, so they are computed only on the clean (t~0) structural pass.
@@ -2505,6 +2525,9 @@ class ZonkeyLayer(nn.Module):
         dirty_self_cond = recompressed if Config.USE_SELF_COND else None
         dirty_share = splitter_existence_share * mid_weight.unsqueeze(1)
         dirty_flow = bool(getattr(Config, "DIRTY_FLOW_LOSS", False))
+        dirty_flow_gate = dirty_flow and bool(getattr(Config, "DIRTY_FLOW_GATE", False))
+        dirty_extras = extra_negatives if bool(getattr(Config, "DIRTY_EXTRA_NEGATIVES", False)) else None
+        dirty_if_w = float(self._level_setting("DIRTY_INTERFACE_WEIGHT", 0.0) or 0.0)
         # DDMM_PATH_WEIGHT: this share of the DDMM pass's reconstruction loss scores the answer
         # against the path from the estimate the state was built from (denoised_mid) to the truth,
         # the rest against the truth alone (0 = the truth alone).
@@ -2528,7 +2551,11 @@ class ZonkeyLayer(nn.Module):
             detach_targets=detach,
             gate_codes=gate_codes,
             gate_ids=window_ids,
+            extra_negatives=dirty_extras,
+            flow_mid_weight=mid_weight.detach() if dirty_flow_gate else None,
+            return_identifiable=(self.level > 0 and dirty_if_w > 0),
         )
+        dirty_ident = dirty_losses.pop("_identifiable", None)
 
         interface_sequence_loss = clean_compressed.new_zeros(())
         interface_existence_loss = clean_compressed.new_zeros(())
@@ -2545,6 +2572,29 @@ class ZonkeyLayer(nn.Module):
                     displaced=margin_moved,
                 )
             )
+
+        dirty_interface_sequence_loss = clean_compressed.new_zeros(())
+        dirty_interface_existence_loss = clean_compressed.new_zeros(())
+        dirty_interface_metrics = {}
+        if self.level > 0 and dirty_if_w > 0:
+            pred_dirty_children = self.as_children(denoised_dirty)
+            true_dirty_children = self.as_children(input_sequence)
+            real_rows_d = (true_dirty_children.detach().abs().sum(-1) > 0).to(is_real_inferred_dirty.dtype)
+            win_gate = mid_weight.detach().to(is_real_inferred_dirty.dtype)
+            gate_p = float(getattr(Config, "SEQUENCE_RECON_T_GATE_POWER", 0.0))
+            if gate_p != 0.0:
+                win_gate = win_gate * ((1.0 - t_dirty.detach().clamp(0.0, 1.0)).clamp_min(0.0) ** gate_p).to(win_gate.dtype)
+            if dirty_ident is not None:
+                win_gate = win_gate * dirty_ident.detach().to(win_gate.dtype)
+            dirty_pos_weights = is_real_inferred_dirty[:, ::self.k].detach() * real_rows_d * win_gate.unsqueeze(1)
+            dirty_interface_sequence_loss, dirty_interface_existence_loss, raw_dirty_if_metrics = (
+                self.calculate_interface_consistency_loss(
+                    pred_dirty_children, true_dirty_children, dirty_pos_weights, bank=bank, displaced=None,
+                )
+            )
+            for mk, mv in raw_dirty_if_metrics.items():
+                if mk.startswith("metric_"):
+                    dirty_interface_metrics["metric_dirty_" + mk[len("metric_"):]] = mv
 
         # MLM robustness on the (near-clean) denoised reconstruction.
         denoised_mlm_loss = None
@@ -2666,6 +2716,10 @@ class ZonkeyLayer(nn.Module):
             interface_weight = Config.INTERFACE_CONSISTENCY_WEIGHT[self.level]
             losses["interface_sequence_loss"] = interface_sequence_loss * interface_weight
             losses["interface_existence_loss"] = interface_existence_loss * interface_weight
+            if dirty_if_w > 0:
+                losses["dirty_interface_sequence_loss"] = dirty_interface_sequence_loss * dirty_if_w
+                losses["dirty_interface_existence_loss"] = dirty_interface_existence_loss * dirty_if_w
+                losses.update(dirty_interface_metrics)
         if ar_out is not None:
             # "ar_*" terms: added on top of the level's mean and left out of loss/progress
             # (models/zonkey.py, EXTRA_LOSS_PREFIXES).
@@ -2690,6 +2744,8 @@ class ZonkeyLayer(nn.Module):
         for name, (pass_losses, scale) in progress_scale.items():
             if pass_losses is not None and "progress_reconstruction_loss" in pass_losses:
                 losses["metric_progress_" + name] = pass_losses["progress_reconstruction_loss"] * scale
+        if dirty_losses is not None and "progress_flow_velocity_loss" in dirty_losses:
+            losses["metric_progress_dirty_flow_velocity_loss"] = dirty_losses["progress_flow_velocity_loss"] * flow_w
         for name in ("interface_sequence_loss", "interface_existence_loss"):
             value = interface_metrics.pop("progress_" + name, None)
             if value is not None and self.level > 0:
@@ -3068,6 +3124,7 @@ class ZonkeyLayer(nn.Module):
             self_cond = None  # first step has no previous estimate (matches training)
             feed_estimate = bool(Config.USE_SELF_COND) and bool(
                 self._level_setting("SAMPLE_SELF_COND", True) if use_self_cond is None else use_self_cond)
+            ode_below_t = float(self._level_setting("SAMPLE_ODE_BELOW_T", 0.0) or 0.0)
             for step in range(num_diffusion_steps):
                 t_cur = ts[step]
                 t_next = ts[step + 1]
@@ -3079,7 +3136,8 @@ class ZonkeyLayer(nn.Module):
                     self_cond = x1_hat  # feed this step's estimate to the next step
                 x_t_unit = F.normalize(x_t.reshape(batch_size, -1), p=2, dim=-1)
                 x1_unit = F.normalize(x1_hat.reshape(batch_size, -1), p=2, dim=-1)
-                if sampler == "renoise":
+                use_renoise = (sampler == "renoise") and not (ode_below_t > 0.0 and float(t_cur) <= ode_below_t)
+                if use_renoise:
                     # Re-noise this step's estimate to the next noise level with fresh noise:
                     # the next state is "estimate + noise at t_next" with the estimate as the
                     # self-condition, exactly the dirty pass's training input (at any step size),

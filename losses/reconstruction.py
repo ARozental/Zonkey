@@ -264,7 +264,7 @@ def calculate_reconstruction_loss(
     path_weight=None,
 ):
     # path_weight: as in calculate_token_loss; the path term is _child_path_ce and shares the
-    # direct term's sampled negatives. Not combined with extra_neg_sim (clean pass only).
+    # direct term's sampled negatives (combined with extra_neg_sim when DIRTY_EXTRA_NEGATIVES is on).
     # extra_neg_sim: optional [batch, seq_len, K] cosines of the prediction to extra negatives
     # (context guesses, mined neighbours), -1 where unavailable; appended after the fakes.
     # metric_out: optional dict; receives "value", the loss (no grad) without the extra
@@ -434,18 +434,18 @@ def calculate_reconstruction_loss(
             # detached in that CE), and the child codes get the gradient of the in-batch CE
             # without them (prediction detached), exactly as before the extras existed. The
             # value is that of the CE with the extras.
-            ce_loss = contrastive_ce(denoised_norm, target_norm.detach(), extra_neg_sim)
+            ce_direct = contrastive_ce(denoised_norm, target_norm.detach(), extra_neg_sim)
             ce_child = contrastive_ce(denoised_norm.detach(), target_norm, None)
             ce_plain = ce_child.detach()
-            ce_loss = ce_loss + (ce_child - ce_plain)
+            ce_loss = ce_direct + (ce_child - ce_plain)
         else:
             ce_loss = contrastive_ce(denoised_norm, target_norm, None)
             ce_plain = ce_loss.detach()
-            if previous_denoised is not None and path_weight:
-                path_ce, path_t = _child_path_ce(denoised, previous_denoised, target_sequences, splitter_existence_share,
-                                                 sampled_indices, fake_neg_norm)
-                ce_loss = (1.0 - path_weight) * ce_loss + path_weight * path_ce
-                _path_metrics(metric_out, path_ce, path_t, splitter_existence_share)
+        if previous_denoised is not None and path_weight:
+            path_ce, path_t = _child_path_ce(denoised, previous_denoised, target_sequences, splitter_existence_share,
+                                             sampled_indices, fake_neg_norm)
+            ce_loss = (1.0 - path_weight) * ce_loss + path_weight * path_ce
+            _path_metrics(metric_out, path_ce, path_t, splitter_existence_share)
 
         pos_cos = pos_sim.reshape(batch, seq_len)
         direct_w = float(getattr(Config, "DIRECT_COSINE_WEIGHT", 0.0))
