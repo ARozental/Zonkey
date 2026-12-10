@@ -114,8 +114,8 @@
     ],
     "DIRTY_RECONSTRUCTION_WEIGHT": [
         2.0,
-        6.0,
-        6.0
+        2.0,
+        2.0
     ],
     "CLEAN_RECONSTRUCTION_WEIGHT": [
         2.0,
