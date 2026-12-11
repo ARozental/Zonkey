@@ -1076,6 +1076,7 @@ class ZonkeyLayer(nn.Module):
         self_cond_keep: Optional[torch.Tensor] = None,
         path_weight: Optional[float] = None,
         flow_mid_weight: Optional[torch.Tensor] = None,
+        flow_fresh: Optional[torch.Tensor] = None,
         return_identifiable: bool = False,
         ) -> Tuple[torch.Tensor, Optional[dict], torch.Tensor]:
         # Flow-matching corruption: interpolate the clean compressed vector toward
@@ -1116,7 +1117,7 @@ class ZonkeyLayer(nn.Module):
             flow_target_early = compressed if x0_target is None else x0_target
             precomputed_flow, identifiable = self._frozen_compressor_flow(
                 denoised, is_real_inferred, noisy_compressed, flow_target_early,
-                flow_mid_weight=flow_mid_weight,
+                flow_mid_weight=flow_mid_weight, flow_fresh=flow_fresh,
                 need_identifiable=need_ident, gate_codes=gate_codes, gate_ids=gate_ids,
             )
             x1_hat = None
@@ -1292,7 +1293,10 @@ class ZonkeyLayer(nn.Module):
                 if flow_mid_weight is not None:
                     flow_w_vec = flow_mid_weight.reshape(B).to(per_sample_flow.dtype)
                     if identifiable is not None:
-                        flow_w_vec = flow_w_vec * identifiable.reshape(B).to(per_sample_flow.dtype)
+                        ident_w = identifiable.reshape(B).to(per_sample_flow.dtype)
+                        if flow_fresh is not None:
+                            ident_w = torch.where(flow_fresh.reshape(B), torch.ones_like(ident_w), ident_w)
+                        flow_w_vec = flow_w_vec * ident_w
                     losses["flow_velocity_loss"] = (per_sample_flow * flow_w_vec).mean()
                     losses["progress_flow_velocity_loss"] = per_sample_flow.detach().mean()
                 else:
@@ -1319,6 +1323,7 @@ class ZonkeyLayer(nn.Module):
         noisy_compressed: torch.Tensor,
         flow_target: torch.Tensor,
         flow_mid_weight: Optional[torch.Tensor],
+        flow_fresh: Optional[torch.Tensor],
         need_identifiable: bool,
         gate_codes: Optional[torch.Tensor],
         gate_ids: Optional[torch.Tensor],
@@ -1347,7 +1352,10 @@ class ZonkeyLayer(nn.Module):
         if flow_mid_weight is not None:
             flow_w_vec = flow_mid_weight.detach().reshape(B).to(per_sample_flow.dtype)
             if identifiable is not None:
-                flow_w_vec = flow_w_vec * identifiable.reshape(B).to(per_sample_flow.dtype)
+                ident_w = identifiable.reshape(B).to(per_sample_flow.dtype)
+                if flow_fresh is not None:
+                    ident_w = torch.where(flow_fresh.reshape(B), torch.ones_like(ident_w), ident_w)
+                flow_w_vec = flow_w_vec * ident_w
             flow_loss = (per_sample_flow * flow_w_vec).mean()
             progress_flow = per_sample_flow.detach().mean()
         else:
@@ -1619,6 +1627,7 @@ class ZonkeyLayer(nn.Module):
         bank: Optional[dict] = None,
         displaced: Optional[torch.Tensor] = None,
         from_ar: bool = False,
+        train_child: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor, dict]:
         """Make this level's predicted child codes decode like the real child codes.
 
@@ -1713,7 +1722,10 @@ class ZonkeyLayer(nn.Module):
                     predicted, n_pass, through_estimate=True, return_estimates=True)
             # The child term decodes the same values again (its gradient goes into the child, not
             # into this level): the codes between its passes are the ones just computed.
-            child_passes = lower.ar_decode_passes(predicted.detach(), n_pass, handed=[e.detach() for e in estimates])
+            if train_child:
+                child_passes = lower.ar_decode_passes(predicted.detach(), n_pass, handed=[e.detach() for e in estimates])
+            else:
+                child_passes = [(s.detach(), r.detach()) for s, r in student_passes]
         else:
             # Parent term (C4a, C4b): the child is frozen, so this gradient reaches only this level.
             with _frozen_parameters(lower):
@@ -1724,7 +1736,10 @@ class ZonkeyLayer(nn.Module):
             # 97% of the children L0 misread were such near-misses (the parent's prediction was
             # closest to the right code, ~1.5 deg away), and L0 was far more fragile along these
             # directions than along random ones (word acc 0.65 vs 0.98 at 1 deg).
-            child_passes = [lower.compressed_to_denoised(predicted.detach(), t0, self_cond=None, time_token=ar_token)]
+            if train_child:
+                child_passes = [lower.compressed_to_denoised(predicted.detach(), t0, self_cond=None, time_token=ar_token)]
+            else:
+                child_passes = [(s.detach(), r.detach()) for s, r in student_passes]
         n_pass = len(student_passes)
         student_sequence, student_real = student_passes[0]
 
@@ -1762,17 +1777,20 @@ class ZonkeyLayer(nn.Module):
                 parent_loss, _ = calculate_token_loss(
                     teacher_ids, student_i, content_weight, lower.previous_layer, detach_table=True,
                     sample_weight=p)
-                child_loss, _ = calculate_token_loss(
-                    child_teacher_ids, child_i, child_content_weight, lower.previous_layer, detach_table=True,
-                    sample_weight=child_weight)
-                sequence_loss = parent_loss + child_loss if sequence_loss is None else sequence_loss + parent_loss + child_loss
+                term = parent_loss
+                if train_child:
+                    child_loss, _ = calculate_token_loss(
+                        child_teacher_ids, child_i, child_content_weight, lower.previous_layer, detach_table=True,
+                        sample_weight=child_weight)
+                    term = term + child_loss
+                sequence_loss = term if sequence_loss is None else sequence_loss + term
             sequence_loss = sequence_loss / n_pass
             with torch.no_grad():
                 progress_sequence = sum(
                     calculate_token_loss(teacher_ids, student_i.detach(), content_weight,
                                          lower.previous_layer, detach_table=True)[0]
-                    + calculate_token_loss(child_teacher_ids, child_i.detach(), child_content_weight,
-                                           lower.previous_layer, detach_table=True)[0]
+                    + (calculate_token_loss(child_teacher_ids, child_i.detach(), child_content_weight,
+                                            lower.previous_layer, detach_table=True)[0] if train_child else 0.0)
                     for (student_i, _), (child_i, _) in zip(student_passes, child_passes)) / n_pass
                 # Measured only where the teacher decode is confident (char prob >= 0.5 under
                 # the loss's 2*atanh(cos) logits): while level 0 still decodes every code to
@@ -1855,13 +1873,15 @@ class ZonkeyLayer(nn.Module):
             student_sequence, student_real = student_passes[0]
             sequence_loss = sum(
                 self._interface_vocab_ce(lower, student_i, teacher_sequence, content_weight, p)
-                + self._interface_vocab_ce(lower, child_i, child_teacher_sequence, child_content_weight, child_weight)
+                + (self._interface_vocab_ce(lower, child_i, child_teacher_sequence, child_content_weight, child_weight)
+                   if train_child else 0.0)
                 for (student_i, _), (child_i, _) in zip(student_passes, child_passes)) / n_pass
             with torch.no_grad():
                 ones = torch.ones_like(p)
                 progress_sequence = sum(
                     self._interface_vocab_ce(lower, student_i.detach(), teacher_sequence, content_weight, ones)
-                    + self._interface_vocab_ce(lower, child_i.detach(), child_teacher_sequence, child_content_weight, ones)
+                    + (self._interface_vocab_ce(lower, child_i.detach(), child_teacher_sequence, child_content_weight, ones)
+                       if train_child else 0.0)
                     for (student_i, _), (child_i, _) in zip(student_passes, child_passes)) / n_pass
                 cos = F.cosine_similarity(student_sequence.detach(), teacher_sequence, dim=-1)
                 for suffix, m in groups:
@@ -1887,13 +1907,13 @@ class ZonkeyLayer(nn.Module):
 
         existence_loss = sum(
             (existence_kl(student_real_i, teacher_real) * p).mean()
-            + (existence_kl(child_real_i, child_teacher_real) * child_weight).mean()
+            + ((existence_kl(child_real_i, child_teacher_real) * child_weight).mean() if train_child else 0.0)
             for (_, student_real_i), (_, child_real_i) in zip(student_passes, child_passes)) / n_pass
         with torch.no_grad():
             metrics["progress_interface_sequence_loss"] = progress_sequence.detach()
             metrics["progress_interface_existence_loss"] = (sum(
                 existence_kl(student_real_i.detach(), teacher_real).mean()
-                + existence_kl(child_real_i.detach(), child_teacher_real).mean()
+                + (existence_kl(child_real_i.detach(), child_teacher_real).mean() if train_child else 0.0)
                 for (_, student_real_i), (_, child_real_i) in zip(student_passes, child_passes)) / n_pass).detach()
         return sequence_loss, existence_loss, metrics
 
@@ -2514,7 +2534,8 @@ class ZonkeyLayer(nn.Module):
         # effective-SNR schedule (u_to_t), the same map the sampler uses.
         fm_losses = None
         use_fm = bool(getattr(Config, "FM_PASS", True))
-        u_fm = torch.rand(batch, device=clean_compressed.device, dtype=clean_compressed.dtype) ** Config.T_FM_EXPONENT
+        t_fm_exp = float(self._level_setting("T_FM_EXPONENT", 1.0))
+        u_fm = torch.rand(batch, device=clean_compressed.device, dtype=clean_compressed.dtype) ** t_fm_exp
         t_fm = self.u_to_t(u_fm)
         x_t_fm = self.add_noise(fm_source, t_fm) if use_fm else None
 
@@ -2573,7 +2594,7 @@ class ZonkeyLayer(nn.Module):
         # the identifiability gate drops hopeless high-noise targets, and (1 - t_mid) keeps
         # down-weighting uninformative intermediates.
         with torch.no_grad():
-            u_dirty = torch.rand(batch, device=clean_compressed.device, dtype=clean_compressed.dtype) ** Config.T_FM_EXPONENT
+            u_dirty = torch.rand(batch, device=clean_compressed.device, dtype=clean_compressed.dtype) ** t_fm_exp
             b_mid = self.beta_dist.sample((batch,)).to(clean_compressed.dtype)
             t_dirty = self.u_to_t(u_dirty)
             t_mid = self.u_to_t(u_dirty + (1.0 - u_dirty) * b_mid)
@@ -2583,6 +2604,7 @@ class ZonkeyLayer(nn.Module):
             # self-condition (the FM pass's input), weighted as a clean estimate (1 - t_mid -> 1).
             q_true = float(getattr(Config, "DIRTY_TRUE_CODE_PROB", 0.0))
             sc_keep = None
+            fresh = None
             center = recompressed
             mid_weight = 1.0 - t_mid
             if q_true > 0:
@@ -2632,6 +2654,7 @@ class ZonkeyLayer(nn.Module):
             gate_ids=window_ids,
             extra_negatives=dirty_extras,
             flow_mid_weight=mid_weight.detach() if dirty_flow_gate else None,
+            flow_fresh=fresh if dirty_flow_gate else None,
             return_identifiable=(self.level > 0 and dirty_if_w > 0),
         )
         dirty_ident = dirty_losses.pop("_identifiable", None)
@@ -2666,9 +2689,11 @@ class ZonkeyLayer(nn.Module):
             if dirty_ident is not None:
                 win_gate = win_gate * dirty_ident.detach().to(win_gate.dtype)
             dirty_pos_weights = is_real_inferred_dirty[:, ::self.k].detach() * real_rows_d * win_gate.unsqueeze(1)
+            dirty_train_child = bool(self._level_setting("DIRTY_INTERFACE_TRAIN_CHILD", False))
             dirty_interface_sequence_loss, dirty_interface_existence_loss, raw_dirty_if_metrics = (
                 self.calculate_interface_consistency_loss(
                     pred_dirty_children, true_dirty_children, dirty_pos_weights, bank=bank, displaced=None,
+                    train_child=dirty_train_child,
                 )
             )
             for mk, mv in raw_dirty_if_metrics.items():
@@ -3106,9 +3131,13 @@ class ZonkeyLayer(nn.Module):
         return compressed_out, is_real_out, span_out, id_out
 
     def _level_setting(self, name: str, default):
-        """This level's entry of a per-level Config list, or `default` when unset."""
+        """This level's entry of a per-level Config list (or the scalar itself), or `default` when unset."""
         values = getattr(Config, name, None)
-        if values is None or self.level >= len(values) or values[self.level] is None:
+        if values is None:
+            return default
+        if not isinstance(values, (list, tuple)):
+            return values
+        if self.level >= len(values) or values[self.level] is None:
             return default
         return values[self.level]
 

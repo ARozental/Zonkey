@@ -781,13 +781,13 @@ class PlZonkey(pl.LightningModule):
                     self.tb_writer.add_scalar(f"loss/progress_{l}", value, log_step)
             # Learning rate of each group (Muon group first, as before; Adam group separately;
             # encode groups get an "_encode" suffix when ENCODE_LR_SCALE splits them out).
-            logged_lr_tags = set()
+            lr_by_tag = {}
             for group in optimizer.param_groups:
                 base_tag = "training/learning_rate" if group.get("use_muon", True) else "training/learning_rate_adam"
                 tag = base_tag + ("_encode" if group.get("is_encode", False) else "")
-                if tag not in logged_lr_tags:
-                    self.tb_writer.add_scalar(tag, group["lr"], log_step)
-                    logged_lr_tags.add(tag)
+                lr_by_tag[tag] = max(lr_by_tag.get(tag, 0.0), float(group["lr"]))
+            for tag, lr_val in lr_by_tag.items():
+                self.tb_writer.add_scalar(tag, lr_val, log_step)
 
         del total_loss, leveled_compressed, leveled_losses
 

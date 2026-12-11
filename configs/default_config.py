@@ -515,10 +515,10 @@ class Config:
     FM_PASS = True
     DIRTY_TRUE_CODE_PROB = 0.0
     DIRTY_FLOW_LOSS = False
-    # True: weight dirty_flow_velocity_loss per sample by mid_weight * identifiable ((1 - t_mid) *
-    # identifiable on estimate-centered rows, identifiable on true-code-centered rows), matching
-    # dirty_reconstruction_loss so unidentifiable off-path states do not pull low-t estimates
-    # toward the barycenter; loss/progress still reads the ungated flow loss.
+    # True: weight dirty_flow_velocity_loss per sample by 1 on true-code-centered rows (so high-t
+    # flow matching keeps full supervision across t in [0, 1]) and by (1 - t_mid) * identifiable on
+    # estimate-centered rows (so unidentifiable off-path states do not pull low-t estimates toward
+    # the barycenter); loss/progress still reads the ungated flow loss.
     DIRTY_FLOW_GATE = False
     # True (with DETACH_GENERATIVE_TARGETS): freeze self.compressor's weights during the
     # recompression x1_hat = self.compress(denoised) inside flow_velocity_loss; the gradient still
@@ -532,6 +532,10 @@ class Config:
     # Added via EXTRA_LOSS_PREFIXES ("dirty_interface_") so other terms keep their weight and
     # loss/progress keeps its fixed-task definition.
     DIRTY_INTERFACE_WEIGHT = None
+    # Per level or bool (default False = parent-only): whether dirty_interface also runs the child
+    # half that trains the lower level's t=0 decoder on detached t_dirty predictions. Generation
+    # finishes denoising to t=0 before handing codes down, so parent-only is the uniform default.
+    DIRTY_INTERFACE_TRAIN_CHILD = False
     # With DIRTY_TRUE_CODE_PROB > 0: probability that a sample of the merged pass carries the
     # self-condition, drawn independently of whether it is centered on the true code or on the
     # model's estimate. None: the old coupling (self-condition exactly on the estimate-centered

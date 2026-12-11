@@ -93,7 +93,6 @@ def test_fork_config_changes_only_intended_keys():
 
     assert not removed, f"Unexpected removed keys: {removed}"
     assert added == {
-        "ENCODE_LR_SCALE": 0.1,
         "EMA_DECAY": 0.995,
         "T_FM_EXPONENT": 1.0,
         "DIRTY_FLOW_GATE": True,
@@ -103,8 +102,7 @@ def test_fork_config_changes_only_intended_keys():
         "SAMPLE_ODE_BELOW_T": [0.0, 0.15, 0.15],
     }, added
     assert changed == {
-        "LR_DECAY_STEPS": (125000, 250000),
-        "MAX_STEPS": (200000, 250000),
+        "LR_DECAY_STEPS": (125000, 200000),
         "COMPRESSION_PENALTY": ([0.5, 0.5, 0.4], [0.5, 0.4, 0.4]),
         "SAMPLE_STEPS": ([30, 400, 400], [30, 150, 150]),
         "SAMPLE_RENOISE_SCALE": ([1.0, 0.8, 0.8], [1.0, 1.0, 1.0]),
@@ -208,11 +206,22 @@ def test_dirty_flow_gate_and_compressor_freeze():
             assert torch.allclose(g_cur, g_ref, atol=1e-5), f"denoiser grad mismatch on {n}"
 
         torch.manual_seed(50)
+        fresh_mask = torch.tensor([True, False, True, False, False, True])
         _, losses_gated, _ = layer._denoise_and_reconstruct(
             codes, seq, bos, t_dirty, share, original_position=pos, clean=False,
             x0_target=x0_tgt, compute_flow_loss=True, detach_targets=True,
-            gate_codes=x0_tgt, gate_ids=ids, flow_mid_weight=mid_w,
+            gate_codes=x0_tgt, gate_ids=ids, flow_mid_weight=mid_w, flow_fresh=fresh_mask,
         )
+        # Verify fresh=True rows get full weight 1.0 (not attenuated by identifiable)
+        torch.manual_seed(50)
+        _, losses_all_fresh, _ = layer._denoise_and_reconstruct(
+            codes, seq, bos, t_dirty, share, original_position=pos, clean=False,
+            x0_target=x0_tgt, compute_flow_loss=True, detach_targets=True,
+            gate_codes=x0_tgt, gate_ids=ids, flow_mid_weight=torch.ones_like(mid_w),
+            flow_fresh=torch.ones(B, dtype=torch.bool),
+        )
+        assert torch.allclose(losses_all_fresh["flow_velocity_loss"].detach(),
+                              losses_ungated["flow_velocity_loss"].detach(), atol=1e-6)
         assert torch.allclose(losses_gated["progress_flow_velocity_loss"],
                               losses_ungated["flow_velocity_loss"].detach(), atol=1e-5)
         assert float(losses_gated["flow_velocity_loss"]) < float(losses_ungated["flow_velocity_loss"])
@@ -286,6 +295,7 @@ def test_dirty_interface_loss_and_extra_prefix_routing():
         l1_den = sum(p.grad.abs().sum().item() for p in m.layers[1].denoiser.parameters() if p.grad is not None)
         l0_den = sum(p.grad.abs().sum().item() for p in m.layers[0].denoiser.parameters() if p.grad is not None)
         assert l1_den > 0, "dirty interface parent term must reach level 1 denoiser"
+        assert l0_den == 0.0, f"parent-only dirty interface must not touch lower level t=0 decoder (got {l0_den})"
         print(f"dirty interface: routed via EXTRA_LOSS_PREFIXES, parent grad={l1_den:.3g}, child grad={l0_den:.3g}")
     finally:
         _restore(keep)
