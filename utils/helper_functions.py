@@ -439,6 +439,7 @@ def compute_isotropy_loss(
     memory_valid: Optional[torch.Tensor] = None,   # (Q,) bool, False for unfilled queue rows
     content_ids: Optional[torch.Tensor] = None,    # (B,) content id per vector, < 0 = none
     memory_ids: Optional[torch.Tensor] = None,     # (Q,) content ids of the queue rows
+    floor: Optional[float] = None,                 # a number of directions (Config.ISOTROPY_FLOOR); None / 0 = none
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """How many directions of the sphere the codes use (Config.ISOTROPY_WEIGHT).
 
@@ -452,6 +453,10 @@ def compute_isotropy_loss(
     same reward for every doubling of the directions in use at any stage (a penalty on E itself
     weakens with E and, on centred codes, falls when the codes merely move toward their mean);
     directions = 1 / E, detached.
+
+    With `floor` the loss is log(floor * E) cut at zero: the same term with the same gradient while
+    the codes use fewer than `floor` directions, exactly zero (value and gradient) once they use
+    more. The weight then sets how firmly the floor is held, not where the codes end up.
 
     Pairs: each code of this batch with every other code of the batch and with every filled row
     of the memory queue. The gradient reaches the batch's codes only. A pair of two windows with
@@ -504,6 +509,8 @@ def compute_isotropy_loss(
         return zero, zero.detach()
     E = ((sim * sim) * w).sum() / total
     E = E.clamp_min(1e-12)
+    if floor is not None and float(floor) > 0.0:
+        return torch.log(E * float(floor)).clamp_min(0.0), (1.0 / E).detach()
     return torch.log(E * D), (1.0 / E).detach()
 
 

@@ -1010,6 +1010,24 @@ class PlZonkey(pl.LightningModule):
         print(line)
         for text in texts[1:3]:
             print("  " + text[:100])
+        # With SAMPLE_CHILD_REFINE_BELOW_T on at this level the numbers above are the refined sampler's.
+        # The same number of samples drawn without it is scored beside them (gen_L<level>_plain_*), so a
+        # change of the sampler and the model's own progress stay apart in the logged series.
+        if level > 0 and float(self.model.layers[level]._level_setting("SAMPLE_CHILD_REFINE_BELOW_T", 0.0) or 0.0) > 0.0:
+            kept = Config.SAMPLE_CHILD_REFINE_BELOW_T
+            Config.SAMPLE_CHILD_REFINE_BELOW_T = None
+            try:
+                plain = [self.model.token_ids_to_text(ids) for ids in sample_ids(self.model, level, n)]
+            finally:
+                Config.SAMPLE_CHILD_REFINE_BELOW_T = kept
+            out[f"gen_L{level}_plain_chars"] = sum(len(t) for t in plain) / len(plain)
+            line = f"  without the child refinement: mean length {out[f'gen_L{level}_plain_chars']:.1f} characters"
+            if vocab is not None:
+                rate, rate_long, words = word_stats(plain, vocab)
+                if words > 0:
+                    out[f"gen_L{level}_plain_word_rate"], out[f"gen_L{level}_plain_word_rate_long"] = rate, rate_long
+                    line += f", real words {rate:.3f} (of 4 letters or more: {rate_long:.3f}), {words} words"
+            print(line)
 
     def _reconstruction_metrics(self, batch, leveled_compressed, n_docs, out):
         """Config.SAMPLE_METRIC_DOCS: the first n_docs documents of the batch rebuilt from all

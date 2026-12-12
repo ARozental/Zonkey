@@ -94,6 +94,10 @@ def test_fork_config_changes_only_intended_keys():
     assert not removed, f"Unexpected removed keys: {removed}"
     assert added == {
         "ISOTROPY_WEIGHT": [0.3, 0.0, 0.0],
+        "ISOTROPY_FLOOR": [8.0, None, None],
+        "SAMPLE_CHILD_REFINE_BELOW_T": [0.0, 0.0, 0.7],
+        "SAMPLE_CHILD_REFINE_T": 0.35,
+        "SAMPLE_CHILD_REFINE_STEPS": 4,
         "EMA_DECAY": 0.995,
         "T_FM_EXPONENT": 1.0,
         "DIRTY_FLOW_GATE": True,
@@ -105,7 +109,7 @@ def test_fork_config_changes_only_intended_keys():
     assert changed == {
         "LR_DECAY_STEPS": (125000, 200000),
         "COMPRESSION_PENALTY": ([0.5, 0.5, 0.4], [0.5, 0.4, 0.4]),
-        "SAMPLE_STEPS": ([30, 400, 400], [30, 150, 150]),
+        "SAMPLE_STEPS": ([30, 400, 400], [30, 150, 50]),
         "SAMPLE_RENOISE_SCALE": ([1.0, 0.8, 0.8], [1.0, 1.0, 1.0]),
     }, changed
     print("fork config: only intended dirty-pass, LR-split, and sampler keys differ from clean-no-ar")

@@ -67,6 +67,18 @@ class Config:
     # other terms keep their weight and loss/progress is the same sum with or without it) and
     # metric_code_directions (1 / E; with the weight off, on diagnostics steps only).
     ISOTROPY_WEIGHT = None
+    # Per level, None / 0 = no floor (the term above then acts at every spread). A number of directions:
+    # the isotropy term acts only while metric_code_directions is below it (loss = weight x log(floor x E),
+    # cut at zero) and is exactly zero above, so it holds the codes at the floor and leaves them free
+    # above it; reg_isotropy_loss reads zero whenever the floor holds.
+    # Why a floor and why 8 at level 0 (run 20261212-103200_vast8gpu_iso03): without the term level 0's
+    # codes drift into a common mean (it held 0.48 -> 0.59 of their squared norm over 125k -> 135k, 3.4 ->
+    # 2.4 directions, and loss/progress rose with it); weight 0.3 without a floor took them to 23
+    # directions, where the mean holds 0.12 and the term has also doubled the participation ratio of
+    # what is left (10 -> 22) at a cost to the levels above (masked prediction +6% at level 1). 8 can be
+    # met by shedding the common mean alone: at the spectrum the codes had (participation ratio 8-10)
+    # that allows 9-11 directions at most, and at 8 the mean keeps about a quarter of the squared norm.
+    ISOTROPY_FLOOR = None
     LEVEL_LOSS_WEIGHT = [1,1]
     WORKING_LEVEL_LOSS_WEIGHT = 1.0
     EPS = 1e-7
@@ -440,6 +452,22 @@ class Config:
     # (which keep the state's own noise) instead of re-noising with fresh O(t) noise. Picks a mode
     # stochastically at high/mid noise and refines it deterministically at low noise.
     SAMPLE_ODE_BELOW_T = None
+    # Sampler, levels >= 1 (ZonkeyLayer.generate). Per level, None / 0 = off: at steps with t at or below
+    # SAMPLE_CHILD_REFINE_BELOW_T every child the denoiser predicts is first refined by the level below's
+    # own denoiser (SAMPLE_CHILD_REFINE_STEPS state-keeping steps from noise label SAMPLE_CHILD_REFINE_T,
+    # ZonkeyLayer.refine_codes), and only then are the children compressed into the step's estimate.
+    # Why: a one-step answer under uncertainty is a blend of the children it could be, and more training
+    # does not sharpen it (the one-step error of levels 1-2 has not moved since 85k; at level 2 the
+    # generative reconstruction term has no gradient that repeats from batch to batch, at any weighting
+    # of the noise levels). Level 1's sampler still settles on real codes (they use about 16 directions);
+    # level 2's (about 380) re-noises blends. Measured without training (averaged weights, 48 samples
+    # of level 2 from the same noise, real words all / of 4+ letters): 135k 0.39 / 0.09 -> 0.69 / 0.53,
+    # a second seed 0.38 / 0.09 -> 0.66 / 0.49, 125k 0.44 / 0.14 -> 0.73 / 0.56, with [0, 0, 0.7], label
+    # 0.35 and SAMPLE_STEPS 50 at level 2 (as fast as 150 steps without). Do not turn it on for level 1:
+    # level 0's denoiser makes level-1 samples worse (0.81 -> 0.58-0.64).
+    SAMPLE_CHILD_REFINE_BELOW_T = None
+    SAMPLE_CHILD_REFINE_T = 0.35
+    SAMPLE_CHILD_REFINE_STEPS = 4
     # Generation and sample prints: a decoded window keeps the positions whose inferred existence
     # is above this (ZonkeyLayer.generate, for every caller that passes no cut of its own). 0.1
     # (every run so far) also keeps what lies behind a boundary to which the decoding head gives

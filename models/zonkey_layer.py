@@ -2751,6 +2751,7 @@ class ZonkeyLayer(nn.Module):
                     memory_valid=self._drifting_queue.abs().amax(dim=-1) > 0,
                     content_ids=window_ids,
                     memory_ids=self._drifting_queue_ids if window_ids is not None else None,
+                    floor=self._level_setting("ISOTROPY_FLOOR", None),
                 )
         self._pending_clean_for_queue = clean_compressed.detach()
         self._pending_ids_for_queue = window_ids.detach() if window_ids is not None else None
@@ -3233,11 +3234,23 @@ class ZonkeyLayer(nn.Module):
             feed_estimate = bool(Config.USE_SELF_COND) and bool(
                 self._level_setting("SAMPLE_SELF_COND", True) if use_self_cond is None else use_self_cond)
             ode_below_t = float(self._level_setting("SAMPLE_ODE_BELOW_T", 0.0) or 0.0)
+            # SAMPLE_CHILD_REFINE_BELOW_T (levels >= 1): at steps with t at or below it, every child the
+            # denoiser predicts (a code of the level below) is first refined by the level below's own
+            # denoiser (refine_codes) and only then are the children compressed into this step's estimate.
+            # Under uncertainty the denoiser's child is a blend of the children it could be; the level
+            # below turns the blend into a code it accepts, so the estimate is the code of valid children
+            # and the next state is one this level was trained on. Nothing is retrieved from data.
+            refine_below = float(self._level_setting("SAMPLE_CHILD_REFINE_BELOW_T", 0.0) or 0.0)
+            refine_t = float(self._level_setting("SAMPLE_CHILD_REFINE_T", 0.35) or 0.0)
+            refine_steps = int(self._level_setting("SAMPLE_CHILD_REFINE_STEPS", 4) or 0)
+            refine = (self.level > 0 and self.k == 1 and refine_below > 0.0 and refine_t > 0.0 and refine_steps > 0)
             for step in range(num_diffusion_steps):
                 t_cur = ts[step]
                 t_next = ts[step + 1]
                 t_cur_b = t_cur.expand(batch_size)
                 denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_cur_b, self_cond=self_cond)
+                if refine and float(t_cur) <= refine_below:
+                    denoised = self._refine_children(denoised, is_real_inferred, refine_t, refine_steps, existance_cutoff)
                 # Data prediction: re-compress the predicted clean sequence to get x1_hat.
                 x1_hat = self.compress(denoised, is_real_inferred)
                 if feed_estimate:
@@ -3281,6 +3294,49 @@ class ZonkeyLayer(nn.Module):
         existence_mask = (is_real_inferred_final > existance_cutoff).float()
 
         return denoised, existence_mask, is_real_inferred_final
+
+    @torch.no_grad()
+    def refine_codes(self, codes: torch.Tensor, t_start: float, steps: int) -> torch.Tensor:
+        """Vectors [n, CV, d] near this level's codes, taken as states at noise label t_start: `steps`
+        state-keeping steps down to t = 0 with this level's own denoiser (the update of generate()'s
+        'ode' branch; no noise is drawn). Returns the final state [n, CV, d] at this level's code norm:
+        the last step's estimate compress(decode(state)), made at a label above zero, where the flow
+        loss trains the decode to recompress onto its code (at t = 0 it does not)."""
+        n = codes.shape[0]
+        cv, d = Config.COMPRESSION_VECTORS[self.level], Config.D_MODEL[self.level]
+        x_t = (F.normalize(codes.reshape(n, -1).float(), p=2, dim=-1) * self.upwards_norm).view(n, cv, d)
+        u_start = float(self.t_to_u(torch.tensor([float(t_start)], dtype=torch.float64))[0])
+        ts = self.u_to_t(torch.linspace(u_start, 0.0, steps + 1, dtype=torch.float64)).to(device=x_t.device, dtype=torch.float32)
+        self_cond = None
+        for step in range(steps):
+            t_cur, t_next = ts[step], ts[step + 1]
+            denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_cur.expand(n), self_cond=self_cond)
+            x1_hat = self.compress(denoised, is_real_inferred)
+            if Config.USE_SELF_COND:
+                self_cond = x1_hat
+            x_t_unit = F.normalize(x_t.reshape(n, -1), p=2, dim=-1)
+            x1_unit = F.normalize(x1_hat.reshape(n, -1), p=2, dim=-1)
+            velocity = self._sphere_log_map(x_t_unit, x1_unit) / t_cur.clamp(min=1e-3)
+            x_t = (self._sphere_exp_map(x_t_unit, velocity * (t_cur - t_next)) * self.upwards_norm).view(n, cv, d)
+        return x_t
+
+    @torch.no_grad()
+    def _refine_children(self, denoised: torch.Tensor, is_real_inferred: torch.Tensor, t_start: float, steps: int,
+                         existence_cutoff: float) -> torch.Tensor:
+        """generate(), SAMPLE_CHILD_REFINE_*: the predicted children [batch, len, D] with every existing
+        child (existence above the cutoff) replaced by the level below's refine_codes of it, at the
+        child's own length. Positions that do not exist are left as they are."""
+        lower = self.previous_layer
+        mask = is_real_inferred > existence_cutoff
+        if not bool(mask.any()):
+            return denoised
+        kids = denoised[mask]
+        norms = kids.norm(dim=-1, keepdim=True)
+        cv, d = Config.COMPRESSION_VECTORS[lower.level], Config.D_MODEL[lower.level]
+        refined = lower.refine_codes(kids.reshape(-1, cv, d), t_start, steps)
+        out = denoised.clone()
+        out[mask] = (F.normalize(refined.reshape(kids.shape[0], -1), p=2, dim=-1) * norms).to(out.dtype)
+        return out
 
     @torch.no_grad()
     def ar_generate(self, num_children: int, prompt: Optional[torch.Tensor] = None,

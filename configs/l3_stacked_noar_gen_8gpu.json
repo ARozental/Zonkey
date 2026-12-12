@@ -85,6 +85,11 @@
         0.0,
         0.0
     ],
+    "ISOTROPY_FLOOR": [
+        8.0,
+        null,
+        null
+    ],
     "SAVE_EVERY_N_STEPS": 5000,
     "SAVE_LATEST_EVERY_N_STEPS": 1000,
     "PRINT_EVERY_N_STEPS": 2500,
@@ -234,7 +239,7 @@
     "SAMPLE_STEPS": [
         30,
         150,
-        150
+        50
     ],
     "SAMPLE_RENOISE_SCALE": [
         1.0,
@@ -246,6 +251,13 @@
         0.15,
         0.15
     ],
+    "SAMPLE_CHILD_REFINE_BELOW_T": [
+        0.0,
+        0.0,
+        0.7
+    ],
+    "SAMPLE_CHILD_REFINE_T": 0.35,
+    "SAMPLE_CHILD_REFINE_STEPS": 4,
     "SPLITTER_WINDOW_SIZE": [
         16,
         16,

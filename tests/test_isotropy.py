@@ -178,6 +178,76 @@ def test_in_the_model():
             setattr(Config, k, v)
 
 
+def test_floor_cuts_the_term_above_it():
+    """Config.ISOTROPY_FLOOR: below the floor the term and its gradient, above it exactly nothing."""
+    g = torch.Generator().manual_seed(7)
+    D = 64
+    z = torch.zeros(400, D)
+    z[:, :8] = _unit(400, 8, g)                                   # about 8 directions
+    z.requires_grad_(True)
+    plain, dirs = compute_isotropy_loss(z)
+    g_plain = torch.autograd.grad(plain, z)[0]
+    low, dirs_low = compute_isotropy_loss(z, floor=16.0)          # the codes are below this floor
+    assert abs(float(dirs_low) - float(dirs)) < 1e-6
+    assert abs(float(low) - math.log(16.0 / float(dirs))) < 1e-5
+    assert torch.allclose(torch.autograd.grad(low, z)[0], g_plain, atol=1e-7)
+    high, _ = compute_isotropy_loss(z, floor=4.0)                 # and above this one
+    assert float(high) == 0.0
+    g_high = torch.autograd.grad(high, z, allow_unused=True)[0]
+    assert g_high is None or float(g_high.abs().sum()) == 0.0
+    for none in (None, 0, 0.0):                                   # no floor: the term as it was
+        assert float(compute_isotropy_loss(z, floor=none)[0]) == float(plain)
+
+
+def test_floor_in_the_model():
+    """A floor far above the codes gives weight x log(floor / directions); one below them gives zero
+    and no gradient; levels without a floor keep the plain term."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_swiglu_normuon as base
+    from configs.default_config import Config
+    keep = {k: getattr(Config, k) for k in dir(Config) if k.isupper()}
+    try:
+        from models.zonkey import Zonkey
+
+        def t(v):
+            v = v if torch.is_tensor(v) else v.tensor
+            return v if v.ndim == 0 else v.mean()
+
+        def run(floor):
+            base._stacked_config()
+            Config.ISOTROPY_WEIGHT = [0.3, 0.2, 0.0]
+            Config.ISOTROPY_FLOOR = floor
+            torch.manual_seed(0)
+            model = Zonkey()
+            model.train()
+            for layer in model.layers:
+                layer.diagnostics_this_step = False
+            torch.manual_seed(1)
+            texts = torch.randint(3, 60, (Config.BATCH_SIZE, Config.MAX_DOC_LENGTHS[0]))
+            _, losses = model.forward({"full_texts": texts})
+            return model, losses
+
+        D0 = Config.COMPRESSION_VECTORS[0] * 32
+        _, a = run(None)
+        d0, d1 = float(t(a[0]["metric_code_directions"])), float(t(a[1]["metric_code_directions"]))
+        assert abs(float(t(a[0]["reg_isotropy_loss"])) - 0.3 * math.log(D0 / d0)) < 1e-4
+        plain1 = float(t(a[1]["reg_isotropy_loss"]))
+        _, b = run([1e6, None, None])
+        assert abs(float(t(b[0]["reg_isotropy_loss"])) - 0.3 * math.log(1e6 / float(t(b[0]["metric_code_directions"])))) < 1e-3
+        assert abs(float(t(b[1]["reg_isotropy_loss"])) - plain1) < 1e-5          # level 1 has no floor
+        model, c = run([0.5, None, None])                                         # directions are never below 1
+        reg = t(c[0]["reg_isotropy_loss"])
+        assert float(reg) == 0.0
+        params = [p for p in model.layers[0].compressor.parameters() if p.requires_grad]
+        if reg.requires_grad:
+            g = torch.autograd.grad(reg, params, allow_unused=True, retain_graph=True)
+            assert all(x is None or float(x.abs().sum()) == 0.0 for x in g)
+        assert d0 >= 1.0 and d1 >= 1.0
+    finally:
+        for k, v in keep.items():
+            setattr(Config, k, v)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
