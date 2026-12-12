@@ -93,6 +93,7 @@ def test_fork_config_changes_only_intended_keys():
 
     assert not removed, f"Unexpected removed keys: {removed}"
     assert added == {
+        "ISOTROPY_WEIGHT": [0.3, 0.0, 0.0],
         "EMA_DECAY": 0.995,
         "T_FM_EXPONENT": 1.0,
         "DIRTY_FLOW_GATE": True,

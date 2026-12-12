@@ -80,6 +80,11 @@
         0.02,
         0.02
     ],
+    "ISOTROPY_WEIGHT": [
+        0.3,
+        0.0,
+        0.0
+    ],
     "SAVE_EVERY_N_STEPS": 5000,
     "SAVE_LATEST_EVERY_N_STEPS": 1000,
     "PRINT_EVERY_N_STEPS": 2500,
