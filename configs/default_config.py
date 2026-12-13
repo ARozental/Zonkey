@@ -564,6 +564,23 @@ class Config:
     # half that trains the lower level's t=0 decoder on detached t_dirty predictions. Generation
     # finishes denoising to t=0 before handing codes down, so parent-only is the uniform default.
     DIRTY_INTERFACE_TRAIN_CHILD = False
+    # True: allocate one zero-initialized d_model vector per non-top level (Zonkey.parent_time_tokens),
+    # added to time_embedding(0).detach() ONLY when a lower level decodes codes handed down by its
+    # parent during generation and terminal-emission reader training. Rebuild stays on plain t=0.
+    PARENT_TIME_TOKEN = False
+    # Per level (None / 0 = off, levels >= 1): train the child level's t=0 reader (with its
+    # parent_time_token when PARENT_TIME_TOKEN is on) on detached terminal parent emissions
+    # ((at L2: _refine_children) -> compress -> compressed_to_denoised(t=0, self_cond=None))
+    # from up to TERMINAL_INTERFACE_WINDOWS low-noise dirty windows (t_dirty <= TERMINAL_INTERFACE_MAX_T),
+    # strictly on slots where the emitted code still picks the true child in the bank (right_pick == 1).
+    # Routed under "dirty_interface_terminal_*" (EXTRA_LOSS_PREFIXES) so loss/progress is unchanged.
+    TERMINAL_INTERFACE_WEIGHT = None
+    TERMINAL_INTERFACE_WINDOWS = 32
+    TERMINAL_INTERFACE_MAX_T = 0.20
+    # Generation-only assembly override (None = use Config.STITCHER / Config.ASSEMBLY as rebuild does;
+    # "align" = use existence-weighted 1..L overlap alignment during generation while keeping rebuild
+    # on its configured assembly).
+    GEN_ASSEMBLY = None
     # With DIRTY_TRUE_CODE_PROB > 0: probability that a sample of the merged pass carries the
     # self-condition, drawn independently of whether it is centered on the true code or on the
     # model's estimate. None: the old coupling (self-condition exactly on the estimate-centered

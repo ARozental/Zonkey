@@ -112,8 +112,10 @@ def codes_to_text(model, vectors):
     return Zonkey.token_ids_to_text(codes_to_ids(model, vectors))
 
 
-def decode_down_ids(model, level, codes):
-    """Codes [n, CV * d] of `level` (one document) -> Level-0 token IDs tensor."""
+def decode_down_ids(model, level, codes, from_parent: bool = False, assembly_mode: str | None = None):
+    """Codes [n, CV * d] of `level` (one document) -> Level-0 token IDs tensor.
+    from_parent=True explicitly enables each lower level's parent_time_token (generation hand-down);
+    rebuild keeps from_parent=False (plain t=0) and assembly_mode=None."""
     import torch
 
     doc = codes
@@ -125,30 +127,35 @@ def decode_down_ids(model, level, codes):
             noise_level=torch.zeros(doc.shape[0], device=doc.device),
             treat_as_noisy=True,
             num_diffusion_steps=0,
+            use_parent_time_token=bool(from_parent),
         )
-        doc = model.assemble(lv, seq, emask, isr).squeeze(0)
+        doc = model.assemble(lv, seq, emask, isr, mode=assembly_mode).squeeze(0)
     if doc.shape[0] == 0:
         return torch.empty(0, dtype=torch.long, device=codes.device)
     return codes_to_ids(model, doc)
 
 
-def decode_down(model, level, codes):
+def decode_down(model, level, codes, from_parent: bool = False, assembly_mode: str | None = None):
     """Codes [n, CV * d] of `level` (one document) -> text, every level decoding at t=0."""
     from models.zonkey import Zonkey
 
-    return Zonkey.token_ids_to_text(decode_down_ids(model, level, codes))
+    return Zonkey.token_ids_to_text(decode_down_ids(model, level, codes, from_parent=from_parent, assembly_mode=assembly_mode))
 
 
-def sample_ids(model, level, n):
+def sample_ids(model, level, n, assembly_mode: str | None = None):
     """n unconditional samples of `level` (its SAMPLER and SAMPLE_STEPS), each decoded down to
-    Level-0 token IDs with every lower level at t=0: a list of n 1-D tensors."""
+    Level-0 token IDs with every lower level at t=0 (and parent_time_token when configured): a list of n 1-D tensors."""
+    from configs.default_config import Config
+
+    if assembly_mode is None:
+        assembly_mode = getattr(Config, "GEN_ASSEMBLY", None)
     seq, em, isr = model.layers[level].generate(batch_size=n, noise_level=1.0)
     if level == 0:
         return [codes_to_ids(model, seq[i, : int(em[i].sum())]) for i in range(n)]
     out = []
     for i in range(n):
-        kids = model.assemble(level, seq[i : i + 1], em[i : i + 1], isr[i : i + 1]).squeeze(0)
-        out.append(decode_down_ids(model, level - 1, kids))
+        kids = model.assemble(level, seq[i : i + 1], em[i : i + 1], isr[i : i + 1], mode=assembly_mode).squeeze(0)
+        out.append(decode_down_ids(model, level - 1, kids, from_parent=True, assembly_mode=assembly_mode))
     return out
 
 

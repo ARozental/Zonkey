@@ -104,6 +104,11 @@ def test_fork_config_changes_only_intended_keys():
         "FLOW_FREEZE_COMPRESSOR": True,
         "DIRTY_EXTRA_NEGATIVES": True,
         "DIRTY_INTERFACE_WEIGHT": [0.0, 1.0, 1.0],
+        "PARENT_TIME_TOKEN": True,
+        "TERMINAL_INTERFACE_WEIGHT": [0.0, 1.0, 1.0],
+        "TERMINAL_INTERFACE_WINDOWS": 32,
+        "TERMINAL_INTERFACE_MAX_T": 0.2,
+        "GEN_ASSEMBLY": "align",
         "SAMPLE_ODE_BELOW_T": [0.0, 0.15, 0.15],
     }, added
     assert changed == {
@@ -119,9 +124,18 @@ def test_l2_2gpu_baseline_config_matches_l3_slice():
     l2_path = os.path.join(os.path.dirname(FORK_CONFIG), "l2_stacked_noar_gen_2gpu.json")
     l3 = json.load(open(FORK_CONFIG))
     l2 = json.load(open(l2_path))
-    assert set(l3.keys()) == set(l2.keys()), f"Key mismatch: {set(l3) ^ set(l2)}"
+    l3_only_keys = {
+        "PARENT_TIME_TOKEN",
+        "TERMINAL_INTERFACE_WEIGHT",
+        "TERMINAL_INTERFACE_WINDOWS",
+        "TERMINAL_INTERFACE_MAX_T",
+        "GEN_ASSEMBLY",
+    }
+    assert set(l3.keys()) - set(l2.keys()) <= l3_only_keys, f"Unexpected L3-only keys: {set(l3) - set(l2)}"
+    assert not (set(l2.keys()) - set(l3.keys())), f"Unexpected L2-only keys: {set(l2) - set(l3)}"
     diffs = {}
-    for k, v3 in l3.items():
+    for k in set(l2.keys()):
+        v3 = l3[k]
         v2 = l2[k]
         if isinstance(v3, list) and len(v3) == 3 and k != "MAX_DOC_LENGTHS":
             assert v2 == v3[:2], f"Per-level slice mismatch on {k}: {v2} vs {v3[:2]}"
@@ -135,7 +149,7 @@ def test_l2_2gpu_baseline_config_matches_l3_slice():
         "LR_DECAY_STEPS": (200000, 60000),
         "MAX_STEPS": (200000, 60000),
     }, diffs
-    print("l2 2gpu baseline config: exact 2-level slice of l3_stacked_noar_gen_8gpu")
+    print("l2 2gpu baseline config: exact 2-level slice of l3_stacked_noar_gen_8gpu on shared keys")
 
 
 def test_dirty_extra_negatives_and_path_weight_combine():

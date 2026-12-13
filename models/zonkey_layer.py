@@ -359,6 +359,10 @@ class ZonkeyLayer(nn.Module):
             return x
         return x.reshape(*x.shape[:-2], x.shape[-2] // self.k, self.k * x.shape[-1])
 
+    def _parent_time_token(self) -> Optional[torch.Tensor]:
+        ref = getattr(self, "_own_parent_time_token_ref", None)
+        return ref[0] if ref else None
+
     def norm_tokens(self, x: torch.Tensor) -> torch.Tensor:
         """Normalize a token sequence per child (per token at k = 1) to the child-code norm."""
         if self.k == 1:
@@ -1628,6 +1632,8 @@ class ZonkeyLayer(nn.Module):
         displaced: Optional[torch.Tensor] = None,
         from_ar: bool = False,
         train_child: bool = True,
+        train_parent: bool = True,
+        child_time_token: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, dict]:
         """Make this level's predicted child codes decode like the real child codes.
 
@@ -1708,10 +1714,10 @@ class ZonkeyLayer(nn.Module):
                     metrics["metric_interface_p" + suffix] = p[m].mean().detach()
                     metrics["metric_interface_right_pick" + suffix] = right_pick[m].mean().detach()
 
-        ar_token = lower.ar_time_token if from_ar else None
+        ar_token = lower.ar_time_token if from_ar else child_time_token
         with torch.no_grad():
             teacher_sequence, teacher_real = lower.compressed_to_denoised(target, t0, self_cond=None)
-        if from_ar and ar_token is not None:
+        if from_ar and lower.ar_time_token is not None:
             # AR_DECODE_PASSES: the level below decodes the predicted code in that many passes
             # (lower.ar_decode_passes), every pass scored like the single one.
             n_pass = max(1, int(self._level_setting("AR_DECODE_PASSES", 1) or 1))
@@ -1726,6 +1732,13 @@ class ZonkeyLayer(nn.Module):
                 child_passes = lower.ar_decode_passes(predicted.detach(), n_pass, handed=[e.detach() for e in estimates])
             else:
                 child_passes = [(s.detach(), r.detach()) for s, r in student_passes]
+        elif not train_parent:
+            if train_child:
+                child_passes = [lower.compressed_to_denoised(predicted.detach(), t0, self_cond=None, time_token=ar_token)]
+            else:
+                with torch.no_grad():
+                    child_passes = [lower.compressed_to_denoised(predicted.detach(), t0, self_cond=None, time_token=ar_token)]
+            student_passes = [(s.detach(), r.detach()) for s, r in child_passes]
         else:
             # Parent term (C4a, C4b): the child is frozen, so this gradient reaches only this level.
             with _frozen_parameters(lower):
@@ -1774,10 +1787,12 @@ class ZonkeyLayer(nn.Module):
             child_teacher_ids = child_teacher_cos.argmax(-1)
             sequence_loss = None
             for (student_i, _), (child_i, _) in zip(student_passes, child_passes):
-                parent_loss, _ = calculate_token_loss(
-                    teacher_ids, student_i, content_weight, lower.previous_layer, detach_table=True,
-                    sample_weight=p)
-                term = parent_loss
+                term = predicted.new_zeros(())
+                if train_parent:
+                    parent_loss, _ = calculate_token_loss(
+                        teacher_ids, student_i, content_weight, lower.previous_layer, detach_table=True,
+                        sample_weight=p)
+                    term = term + parent_loss
                 if train_child:
                     child_loss, _ = calculate_token_loss(
                         child_teacher_ids, child_i, child_content_weight, lower.previous_layer, detach_table=True,
@@ -1787,8 +1802,8 @@ class ZonkeyLayer(nn.Module):
             sequence_loss = sequence_loss / n_pass
             with torch.no_grad():
                 progress_sequence = sum(
-                    calculate_token_loss(teacher_ids, student_i.detach(), content_weight,
-                                         lower.previous_layer, detach_table=True)[0]
+                    (calculate_token_loss(teacher_ids, student_i.detach(), content_weight,
+                                          lower.previous_layer, detach_table=True)[0] if train_parent else predicted.new_zeros(()))
                     + (calculate_token_loss(child_teacher_ids, child_i.detach(), child_content_weight,
                                             lower.previous_layer, detach_table=True)[0] if train_child else 0.0)
                     for (student_i, _), (child_i, _) in zip(student_passes, child_passes)) / n_pass
@@ -1804,7 +1819,14 @@ class ZonkeyLayer(nn.Module):
                 # the teacher stops: both decodes are read at their own length (existence > 0.1,
                 # the cut generation uses), so "cats" for "cat" is wrong.
                 same_length = ((student_real > 0.1) == keep.bool()).all(-1)
-                word_ok = ((student_ids == teacher_ids) | ~kept).all(-1) & same_length
+                bytes_ok = ((student_ids == teacher_ids) | ~kept).all(-1)
+                word_ok = bytes_ok & same_length
+                keep05 = teacher_real > 0.5
+                kept05 = keep05 & (teacher_prob >= 0.5)
+                words05 = kept05.any(-1) & (kept05 == keep05).all(-1)
+                same_length05 = ((student_real > 0.5) == keep05).all(-1)
+                bytes_ok05 = ((student_ids == teacher_ids) | ~kept05).all(-1)
+                word_ok05 = bytes_ok05 & same_length05
                 for suffix, m in groups:
                     kept_m = kept & m[:, None]
                     if bool(kept_m.any()):
@@ -1812,6 +1834,10 @@ class ZonkeyLayer(nn.Module):
                     words_m = words & m
                     if bool(words_m.any()):
                         metrics["metric_child_word_acc" + suffix] = word_ok[words_m].float().mean().detach()
+                    words05_m = words05 & m & (right_pick > 0.5)
+                    if bool(words05_m.any()):
+                        metrics["metric_child_word_acc_cut05" + suffix] = word_ok05[words05_m].float().mean().detach()
+                        metrics["metric_child_bytes_acc_cut05" + suffix] = bytes_ok05[words05_m].float().mean().detach()
                     # The share of the teacher's words the confidence filter admits to the word metric.
                     has_word = keep.bool().any(-1) & m
                     if bool(has_word.any()):
@@ -1871,18 +1897,25 @@ class ZonkeyLayer(nn.Module):
                 final_sequence, final_real = lower.as_children(final_sequence), final_real[:, ::lower.k]
             student_passes, child_passes = student_list, child_list
             student_sequence, student_real = student_passes[0]
-            sequence_loss = sum(
-                self._interface_vocab_ce(lower, student_i, teacher_sequence, content_weight, p)
-                + (self._interface_vocab_ce(lower, child_i, child_teacher_sequence, child_content_weight, child_weight)
-                   if train_child else 0.0)
-                for (student_i, _), (child_i, _) in zip(student_passes, child_passes)) / n_pass
+            seq_terms, prog_terms = [], []
+            for (student_i, _), (child_i, _) in zip(student_passes, child_passes):
+                s_term = predicted.new_zeros(())
+                p_term = predicted.new_zeros(())
+                if train_parent:
+                    w_par, u_par = self._interface_vocab_ce(
+                        lower, student_i, teacher_sequence, content_weight, p, return_unweighted=True)
+                    s_term = s_term + w_par
+                    p_term = p_term + u_par
+                if train_child:
+                    w_ch, u_ch = self._interface_vocab_ce(
+                        lower, child_i, child_teacher_sequence, child_content_weight, child_weight, return_unweighted=True)
+                    s_term = s_term + w_ch
+                    p_term = p_term + u_ch
+                seq_terms.append(s_term)
+                prog_terms.append(p_term)
+            sequence_loss = sum(seq_terms) / n_pass
             with torch.no_grad():
-                ones = torch.ones_like(p)
-                progress_sequence = sum(
-                    self._interface_vocab_ce(lower, student_i.detach(), teacher_sequence, content_weight, ones)
-                    + (self._interface_vocab_ce(lower, child_i.detach(), child_teacher_sequence, child_content_weight, ones)
-                       if train_child else 0.0)
-                    for (student_i, _), (child_i, _) in zip(student_passes, child_passes)) / n_pass
+                progress_sequence = sum(prog_terms) / n_pass
                 cos = F.cosine_similarity(student_sequence.detach(), teacher_sequence, dim=-1)
                 for suffix, m in groups:
                     w_m = content_weight * m[:, None].to(content_weight.dtype)
@@ -1906,20 +1939,21 @@ class ZonkeyLayer(nn.Module):
             return kl[:, 1:].mean(-1)
 
         existence_loss = sum(
-            (existence_kl(student_real_i, teacher_real) * p).mean()
+            ((existence_kl(student_real_i, teacher_real) * p).mean() if train_parent else predicted.new_zeros(()))
             + ((existence_kl(child_real_i, child_teacher_real) * child_weight).mean() if train_child else 0.0)
             for (_, student_real_i), (_, child_real_i) in zip(student_passes, child_passes)) / n_pass
         with torch.no_grad():
             metrics["progress_interface_sequence_loss"] = progress_sequence.detach()
             metrics["progress_interface_existence_loss"] = (sum(
-                existence_kl(student_real_i.detach(), teacher_real).mean()
+                (existence_kl(student_real_i.detach(), teacher_real).mean() if train_parent else predicted.new_zeros(()))
                 + (existence_kl(child_real_i.detach(), child_teacher_real).mean() if train_child else 0.0)
                 for (_, student_real_i), (_, child_real_i) in zip(student_passes, child_passes)) / n_pass).detach()
         return sequence_loss, existence_loss, metrics
 
     @staticmethod
     def _interface_vocab_ce(lower, student_sequence: torch.Tensor, teacher_sequence: torch.Tensor,
-                            content_weight: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+                            content_weight: torch.Tensor, p: torch.Tensor,
+                            return_unweighted: bool = False):
         """Interface scoring when the child level is >= 1 (C4c): CE of the student decode over a
         vocabulary of real grandchild codes, with entries of the same content id merged into
         one class; the class is the one the teacher decode lands on. Mirrors the level-0
@@ -1928,14 +1962,16 @@ class ZonkeyLayer(nn.Module):
         V_ids = lower._last_doc_ids
         grand = lower.previous_layer
         if V is None or V_ids is None:
-            return student_sequence.sum() * 0.0
+            z = student_sequence.sum() * 0.0
+            return (z, z.detach()) if return_unweighted else z
         if grand is not None and getattr(grand, "_drifting_queue_ids", None) is not None:
             # Whole queue buffer; unfilled slots have id -1 and are masked below (a slice by
             # the fill count would recompile under torch.compile every step until it is full).
             V = torch.cat([V, grand._drifting_queue.to(V.dtype)], dim=0)
             V_ids = torch.cat([V_ids, grand._drifting_queue_ids], dim=0)
         if V.shape[0] == 0:
-            return student_sequence.sum() * 0.0
+            z = student_sequence.sum() * 0.0
+            return (z, z.detach()) if return_unweighted else z
         n, L, D = student_sequence.shape
         V = F.normalize(V.detach().float(), p=2, dim=-1)
         empty = V_ids[None, :] < 0
@@ -1949,7 +1985,80 @@ class ZonkeyLayer(nn.Module):
         ce = torch.logsumexp(logits, dim=-1) - torch.logsumexp(logits.masked_fill(~same, float("-inf")), dim=-1)
         ce = torch.where(valid, ce, torch.zeros_like(ce)).reshape(n, L)
         w = content_weight * valid.reshape(n, L).to(content_weight.dtype)
-        return (ce * w * p[:, None]).sum() / content_weight.sum().clamp_min(Config.EPS)
+        denom = content_weight.sum().clamp_min(Config.EPS)
+        weighted = (ce * w * p[:, None]).sum() / denom
+        if return_unweighted:
+            return weighted, (ce.detach() * w).sum() / denom
+        return weighted
+
+    @torch._dynamo.disable(recursive=False)
+    def calculate_terminal_interface_loss(
+        self,
+        denoised_dirty: torch.Tensor,
+        is_real_inferred_dirty: torch.Tensor,
+        t_dirty: torch.Tensor,
+        input_sequence: torch.Tensor,
+        bank: Optional[dict],
+        child_time_token: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, dict]:
+        """Train the child level's t=0 reader (with child_time_token when provided) on detached
+        terminal parent emissions from low-noise dirty windows (t_dirty <= TERMINAL_INTERFACE_MAX_T),
+        simulating generate()'s exact terminal exit: (optional _refine_children) -> compress ->
+        compressed_to_denoised(t=0, self_cond=None), strictly gated by right_pick == 1 after exit."""
+        zero = denoised_dirty.new_zeros(())
+        if child_time_token is not None:
+            zero = zero + child_time_token.sum() * 0.0
+        if self.level == 0 or denoised_dirty.shape[0] == 0:
+            return zero, zero, {}
+        max_win = max(1, int(self._level_setting("TERMINAL_INTERFACE_WINDOWS", 32) or 32))
+        max_t = float(self._level_setting("TERMINAL_INTERFACE_MAX_T", 0.20) or 0.20)
+        k_win = min(max_win, int(denoised_dirty.shape[0]))
+        with torch.no_grad():
+            win_idx = torch.topk(-t_dirty.detach().float(), k=k_win).indices
+            in_zone = (t_dirty.detach()[win_idx] <= max_t).to(is_real_inferred_dirty.dtype)
+            if not bool((in_zone > 0).any()):
+                return zero, zero, {}
+            sub_den = denoised_dirty.detach()[win_idx]
+            sub_isr = is_real_inferred_dirty.detach()[win_idx]
+            refine_below = float(self._level_setting("SAMPLE_CHILD_REFINE_BELOW_T", 0.0) or 0.0)
+            refine_t = float(self._level_setting("SAMPLE_CHILD_REFINE_T", 0.35) or 0.0)
+            refine_steps = int(self._level_setting("SAMPLE_CHILD_REFINE_STEPS", 4) or 0)
+            gen_cut = float(getattr(Config, "GENERATION_EXISTENCE_CUTOFF", 0.5))
+            if self.level > 0 and self.k == 1 and refine_below > 0.0 and refine_t > 0.0 and refine_steps > 0:
+                sub_den = self._refine_children(sub_den, sub_isr, refine_t, refine_steps, gen_cut)
+            x1_sub = self.compress(sub_den, sub_isr)
+            t0_sub = torch.zeros(k_win, device=x1_sub.device, dtype=x1_sub.dtype)
+            emitted_den, emitted_isr = self.compressed_to_denoised(x1_sub, t0_sub, self_cond=None)
+            pred_children = self.as_children(emitted_den)
+            true_children = self.as_children(input_sequence[win_idx].detach())
+            real_rows = (true_children.abs().sum(-1) > 0).to(emitted_isr.dtype)
+            emitted_child_isr = emitted_isr[:, ::self.k].detach()
+            pos_weights = (emitted_child_isr > 0.1).to(emitted_isr.dtype) * emitted_child_isr * real_rows * in_zone.unsqueeze(1)
+            sub_bank = None
+            if bank is not None:
+                sub_bank = {
+                    "codes": bank["codes"],
+                    "ids": bank["ids"],
+                    "target_ids": bank["target_ids"][win_idx],
+                }
+        seq_loss, ex_loss, raw_metrics = self.calculate_interface_consistency_loss(
+            pred_children,
+            true_children,
+            pos_weights,
+            bank=sub_bank,
+            displaced=None,
+            from_ar=False,
+            train_child=True,
+            train_parent=False,
+            child_time_token=child_time_token,
+        )
+        if child_time_token is not None:
+            seq_loss = seq_loss + child_time_token.sum() * 0.0
+        out_metrics = {}
+        for mk, mv in raw_metrics.items():
+            if mk.startswith("metric_"):
+                out_metrics["metric_terminal_" + mk[len("metric_"):]] = mv
+        return seq_loss, ex_loss, out_metrics
 
     
     @torch.no_grad()
@@ -2378,6 +2487,7 @@ class ZonkeyLayer(nn.Module):
                          child_ids: Optional[torch.Tensor] = None,
                          upward_is_real: Optional[torch.Tensor] = None,
                          doc_token_ids: Optional[torch.Tensor] = None,
+                         child_time_token: Optional[torch.Tensor] = None,
                          ) -> torch.Tensor:
         # window_ids [windows]: content id of each window (this level's codes).
         # child_ids [docs, T]: content id of each input position (None at level 0).
@@ -2700,6 +2810,20 @@ class ZonkeyLayer(nn.Module):
                 if mk.startswith("metric_"):
                     dirty_interface_metrics["metric_dirty_" + mk[len("metric_"):]] = mv
 
+        term_if_w = float(self._level_setting("TERMINAL_INTERFACE_WEIGHT", 0.0) or 0.0)
+        terminal_interface_sequence_loss = clean_compressed.new_zeros(())
+        terminal_interface_existence_loss = clean_compressed.new_zeros(())
+        terminal_interface_metrics = {}
+        if self.level > 0 and term_if_w > 0:
+            terminal_interface_sequence_loss, terminal_interface_existence_loss, terminal_interface_metrics = (
+                self.calculate_terminal_interface_loss(
+                    denoised_dirty, is_real_inferred_dirty, t_dirty, input_sequence, bank,
+                    child_time_token=child_time_token,
+                )
+            )
+        elif child_time_token is not None:
+            terminal_interface_sequence_loss = terminal_interface_sequence_loss + child_time_token.sum() * 0.0
+
         # MLM robustness on the (near-clean) denoised reconstruction.
         denoised_mlm_loss = None
         if use_mlm:
@@ -2825,6 +2949,12 @@ class ZonkeyLayer(nn.Module):
                 losses["dirty_interface_sequence_loss"] = dirty_interface_sequence_loss * dirty_if_w
                 losses["dirty_interface_existence_loss"] = dirty_interface_existence_loss * dirty_if_w
                 losses.update(dirty_interface_metrics)
+            if term_if_w > 0:
+                losses["dirty_interface_terminal_sequence_loss"] = terminal_interface_sequence_loss * term_if_w
+                losses["dirty_interface_terminal_existence_loss"] = terminal_interface_existence_loss * term_if_w
+                losses.update(terminal_interface_metrics)
+            elif child_time_token is not None:
+                losses["dirty_interface_terminal_sequence_loss"] = terminal_interface_sequence_loss * 0.0
         if ar_out is not None:
             # "ar_*" terms: added on top of the level's mean and left out of loss/progress
             # (models/zonkey.py, EXTRA_LOSS_PREFIXES).
@@ -2892,7 +3022,8 @@ class ZonkeyLayer(nn.Module):
                 token_ids: Optional[torch.Tensor] = None, mlm_only: Optional[bool] = False,
                 fake_negatives: Optional[torch.Tensor] = None,
                 child_spans: Optional[torch.Tensor] = None,
-                child_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+                child_ids: Optional[torch.Tensor] = None,
+                child_time_token: Optional[torch.Tensor] = None) -> torch.Tensor:
         # child_spans [docs, T, 2]: character range [a, b) owned by each input position (None
         # at level 0, where position p is character p). child_ids [docs, T]: content id of each
         # input position (None at level 0). Both come from the level below.
@@ -2999,7 +3130,8 @@ class ZonkeyLayer(nn.Module):
             window_ids=window_ids,
             child_ids=child_ids,
             upward_is_real=upward_is_real,
-            doc_token_ids=token_ids if self.level == 0 else None)
+            doc_token_ids=token_ids if self.level == 0 else None,
+            child_time_token=child_time_token)
         if mlm_only:
             return None, None, None, losses, None, None, None, None, None
 
@@ -3155,6 +3287,7 @@ class ZonkeyLayer(nn.Module):
         existance_cutoff: Optional[float] = None,
         treat_as_noisy: bool = False,
         use_self_cond: Optional[bool] = None,
+        use_parent_time_token: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # use_self_cond: feed each step's estimate to the next step as the self-condition.
         # None: this level's SAMPLE_SELF_COND (default on); needs Config.USE_SELF_COND.
@@ -3225,8 +3358,10 @@ class ZonkeyLayer(nn.Module):
             raise ValueError(f"SAMPLER[{self.level}] must be 'ode' or 'renoise', got {sampler!r}")
         if num_diffusion_steps <= 0:
             # Single denoiser evaluation at t_start (used to decode a known compressed
-            # vector, optionally with a little noise).
-            denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_start)
+            # vector, optionally with a little noise, and with parent_time_token when
+            # explicitly decoding a code handed down from the parent during generation).
+            ptok = self._parent_time_token() if use_parent_time_token else None
+            denoised, is_real_inferred = self.compressed_to_denoised(x_t, t_start, time_token=ptok)
         else:
             us = torch.linspace(u_start, 0.0, num_diffusion_steps + 1, dtype=torch.float64)
             ts = self.u_to_t(us).to(device=device, dtype=torch.float32)

@@ -279,7 +279,8 @@ class PlZonkey(pl.LightningModule):
                 continue
             layer.frozen = frozen
             for n, p in self.model.named_parameters():
-                own = n.startswith(f"layers.{l}.") or (l == 0 and n.startswith("token_embedding_layer."))
+                cn = n[len("_orig_mod."):] if n.startswith("_orig_mod.") else n
+                own = cn.startswith(f"layers.{l}.") or cn.startswith(f"parent_time_tokens.{l}") or (l == 0 and cn.startswith("token_embedding_layer."))
                 if own and id(p) in trainable:      # never touch the fixed (requires_grad False) ones
                     p.requires_grad_(not frozen)
             print(f"level {l} {'frozen' if frozen else 'unfrozen'} at step {step}")
@@ -523,8 +524,12 @@ class PlZonkey(pl.LightningModule):
         level_of = {}
         encode_of = {}
         for name, p in self.model.named_parameters():
-            level_of[id(p)] = int(name.split(".")[1]) if name.startswith("layers.") else 0
-            encode_of[id(p)] = self._is_encode_param(name)
+            cname = name[len("_orig_mod."):] if name.startswith("_orig_mod.") else name
+            if cname.startswith("layers.") or cname.startswith("parent_time_tokens."):
+                level_of[id(p)] = int(cname.split(".")[1])
+            else:
+                level_of[id(p)] = 0
+            encode_of[id(p)] = self._is_encode_param(cname)
             if p.requires_grad:
                 use_muon = (
                     p.ndim == 2
@@ -572,6 +577,112 @@ class PlZonkey(pl.LightningModule):
                 if ot:
                     group_specs.append((ot, False, s, is_enc))
         return hidden_matrix_params, other_params, group_specs
+
+    def can_migrate_parent_time_tokens(self, checkpoint: dict) -> bool:
+        """True when checkpoint matches this model everywhere except missing newly enabled
+        parent_time_tokens (zero-init 1-D AdamW vectors appended after self.layers), and its
+        optimizer + EMA states can be migrated losslessly without resetting buffers."""
+        if getattr(self.model, "parent_time_tokens", None) is None:
+            return False
+        own_sd = self.state_dict()
+        ckpt_sd = checkpoint.get("state_dict", checkpoint)
+        missing = set(own_sd.keys()) - set(ckpt_sd.keys())
+        unexpected = set(ckpt_sd.keys()) - set(own_sd.keys())
+        if not missing or unexpected:
+            return False
+        if not all("parent_time_tokens." in k for k in missing):
+            return False
+        if not all(tuple(ckpt_sd[k].shape) == tuple(own_sd[k].shape) for k in ckpt_sd):
+            return False
+        new_tok_params = list(self.model.parent_time_tokens)
+        new_tok_ids = {id(p) for p in new_tok_params}
+        n_new = len(new_tok_params)
+        ema_params = self._ema_params()
+        if len(ema_params) < n_new or [id(p) for p in ema_params[-n_new:]] != [id(p) for p in new_tok_params]:
+            return False
+        old_ema = checkpoint.get("ema_state")
+        if old_ema is not None:
+            if len(old_ema) + n_new != len(ema_params):
+                return False
+            if not all(tuple(e.shape) == tuple(p.shape) for e, p in zip(old_ema, ema_params[:-n_new])):
+                return False
+        opt_states = checkpoint.get("optimizer_states", [])
+        if not opt_states:
+            return True
+        if checkpoint.get("optimizer_layout_version", 1) != 2:
+            return False
+        opt_state = opt_states[0]
+        old_groups = opt_state.get("param_groups", [])
+        if not Config.USE_MUON:
+            return False
+        all_hm, all_ot, group_specs = self._collect_muon_layout()
+        if any(id(p) in new_tok_ids for p in all_hm):
+            return False
+        old_ot = [p for p in all_ot if id(p) not in new_tok_ids]
+        old_specs = [([p for p in ps if id(p) not in new_tok_ids], um) for ps, um, _, _ in group_specs]
+        old_specs = [(len(ps), um) for ps, um in old_specs if ps]
+        old_sig = [(len(g.get("params", [])), bool(g.get("use_muon", False))) for g in old_groups]
+        if old_sig == old_specs:
+            return True
+        return (
+            len(old_groups) == 2
+            and bool(old_groups[0].get("use_muon", False))
+            and not bool(old_groups[1].get("use_muon", False))
+            and len(old_groups[0].get("params", [])) == len(all_hm)
+            and len(old_groups[1].get("params", [])) == len(old_ot)
+        )
+
+    def migrate_checkpoint_for_parent_time_tokens(self, checkpoint: dict) -> dict:
+        """In-place lossless migration adding zero-initialized parent_time_tokens to state_dict,
+        ema_state, and the 1-D AdamW optimizer param_group while preserving 100% of existing
+        NorMuon momentum/variance, AdamW moments/step, and EMA tensors bit-for-bit."""
+        if not self.can_migrate_parent_time_tokens(checkpoint):
+            raise RuntimeError("Checkpoint cannot be losslessly migrated for parent_time_tokens")
+        own_sd = self.state_dict()
+        ckpt_sd = checkpoint["state_dict"]
+        for k in sorted(set(own_sd.keys()) - set(ckpt_sd.keys())):
+            ckpt_sd[k] = torch.zeros_like(own_sd[k], device="cpu")
+        new_tok_params = list(self.model.parent_time_tokens)
+        new_tok_ids = {id(p) for p in new_tok_params}
+        if checkpoint.get("ema_state") is not None:
+            checkpoint["ema_state"] = list(checkpoint["ema_state"]) + [
+                torch.zeros(p.shape, dtype=torch.float32, device="cpu") for p in new_tok_params
+            ]
+        opt_states = checkpoint.get("optimizer_states", [])
+        if opt_states:
+            opt_state = opt_states[0]
+            old_groups = opt_state["param_groups"]
+            all_hm, all_ot, group_specs = self._collect_muon_layout()
+            old_ot = [p for p in all_ot if id(p) not in new_tok_ids]
+            old_specs_ps = [([p for p in ps if id(p) not in new_tok_ids], um) for ps, um, _, _ in group_specs]
+            old_specs_ps = [(ps, um) for ps, um in old_specs_ps if ps]
+            old_sig = [(len(g.get("params", [])), bool(g.get("use_muon", False))) for g in old_groups]
+            old_id_of = {}
+            if old_sig == [(len(ps), um) for ps, um in old_specs_ps]:
+                for (ps, _), g in zip(old_specs_ps, old_groups):
+                    for p, old_pid in zip(ps, g["params"]):
+                        old_id_of[id(p)] = old_pid
+            else:
+                for p, old_pid in zip(all_hm, old_groups[0]["params"]):
+                    old_id_of[id(p)] = old_pid
+                for p, old_pid in zip(old_ot, old_groups[1]["params"]):
+                    old_id_of[id(p)] = old_pid
+            tmpl_opt = self.configure_optimizers()["optimizer"]
+            tmpl_sd = tmpl_opt.state_dict()
+            old_state = opt_state.get("state", {})
+            new_state = {}
+            for (ps, _, _, _), tmpl_g in zip(group_specs, tmpl_sd["param_groups"]):
+                for p, new_pid in zip(ps, tmpl_g["params"]):
+                    if id(p) in new_tok_ids:
+                        continue  # lazy-initialized to exp_avg=0, exp_avg_sq=0, step=0 on first step
+                    old_pid = old_id_of[id(p)]
+                    if old_pid in old_state:
+                        new_state[new_pid] = old_state[old_pid]
+                    elif str(old_pid) in old_state:
+                        new_state[new_pid] = old_state[str(old_pid)]
+            opt_state["param_groups"] = tmpl_sd["param_groups"]
+            opt_state["state"] = new_state
+        return checkpoint
 
     def can_load_or_remap_optimizer_state(self, optimizer_states) -> bool:
         """True when saved optimizer_states either match the current param_groups layout directly
@@ -996,20 +1107,56 @@ class PlZonkey(pl.LightningModule):
         (utils.evaluation.sample_ids: the level's SAMPLER and SAMPLE_STEPS, the levels below at
         t=0). Prints the first as the single sample it replaces, then the numbers and two more
         samples; the word rates and the mean length go into out."""
-        from utils.evaluation import sample_ids, word_stats
-        texts = [self.model.token_ids_to_text(ids) for ids in sample_ids(self.model, level, n)]
+        from utils.evaluation import sample_ids, word_stats, decode_down_ids, codes_to_ids
+        gen_asm = getattr(Config, "GEN_ASSEMBLY", None)
+        seq_g, em_g, isr_g = self.model.layers[level].generate(batch_size=n, noise_level=1.0)
+        if level == 0:
+            raw_ids = [codes_to_ids(self.model, seq_g[i, : int(em_g[i].sum())]) for i in range(n)]
+        else:
+            raw_ids = [
+                decode_down_ids(
+                    self.model, level - 1,
+                    self.model.assemble(level, seq_g[i:i+1], em_g[i:i+1], isr_g[i:i+1], mode=gen_asm).squeeze(0),
+                    from_parent=True, assembly_mode=gen_asm,
+                )
+                for i in range(n)
+            ]
+        texts = [self.model.token_ids_to_text(ids) for ids in raw_ids]
         print(texts[0][:100])
         out[f"gen_L{level}_chars"] = sum(len(t) for t in texts) / len(texts)
         line = f"  {len(texts)} samples of level {level}: mean length {out[f'gen_L{level}_chars']:.1f} characters"
         vocab = self._word_list()
         if vocab is not None:
             rate, rate_long, words = word_stats(texts, vocab)
+            out[f"gen_L{level}_words_per_draw"] = words / max(1, len(texts))
             if words > 0:
                 out[f"gen_L{level}_word_rate"], out[f"gen_L{level}_word_rate_long"] = rate, rate_long
-                line += f", real words {rate:.3f} (of 4 letters or more: {rate_long:.3f}), {words} words"
+                line += f", real words {rate:.3f} (of 4 letters or more: {rate_long:.3f}), {words} words ({out[f'gen_L{level}_words_per_draw']:.1f}/draw)"
         print(line)
         for text in texts[1:3]:
             print("  " + text[:100])
+        # When GEN_ASSEMBLY overrides the default Stitcher assembly, also score the exact same
+        # generated batch with legacy Stitcher assembly so both series stay paired in TensorBoard.
+        if level > 0 and gen_asm is not None and bool(getattr(Config, "STITCHER", True)):
+            st_texts = [
+                self.model.token_ids_to_text(
+                    decode_down_ids(
+                        self.model, level - 1,
+                        self.model.assemble(level, seq_g[i:i+1], em_g[i:i+1], isr_g[i:i+1], mode="stitcher").squeeze(0),
+                        from_parent=True, assembly_mode="stitcher",
+                    )
+                )
+                for i in range(n)
+            ]
+            out[f"gen_L{level}_stitcher_chars"] = sum(len(t) for t in st_texts) / len(st_texts)
+            st_line = f"  with legacy stitcher assembly: mean length {out[f'gen_L{level}_stitcher_chars']:.1f} characters"
+            if vocab is not None:
+                st_rate, st_rate_long, st_words = word_stats(st_texts, vocab)
+                out[f"gen_L{level}_stitcher_words_per_draw"] = st_words / max(1, len(st_texts))
+                if st_words > 0:
+                    out[f"gen_L{level}_stitcher_word_rate"], out[f"gen_L{level}_stitcher_word_rate_long"] = st_rate, st_rate_long
+                    st_line += f", real words {st_rate:.3f} (of 4 letters or more: {st_rate_long:.3f}), {st_words} words"
+            print(st_line)
         # With SAMPLE_CHILD_REFINE_BELOW_T on at this level the numbers above are the refined sampler's.
         # The same number of samples drawn without it is scored beside them (gen_L<level>_plain_*), so a
         # change of the sampler and the model's own progress stay apart in the logged series.
@@ -1109,7 +1256,10 @@ class PlZonkey(pl.LightningModule):
                     group["base_lr"] = Config.LEARNING_RATE
             else:
                 named = [(n, p) for n, p in self.model.named_parameters() if p.requires_grad]
-                level_of = {id(p): (int(n.split(".")[1]) if n.startswith("layers.") else 0) for n, p in named}
+                level_of = {
+                    id(p): (int(n.split(".")[1]) if (n.startswith("layers.") or n.startswith("parent_time_tokens.")) else 0)
+                    for n, p in named
+                }
                 encode_of = {id(p): self._is_encode_param(n) for n, p in named}
                 lvl_buckets = sorted({level_of[id(p)] for _, p in named}) if per_level else [None]
                 enc_buckets = [False, True] if per_encode else [None]
@@ -1149,40 +1299,65 @@ class Zonkey(nn.Module):
             else:
                 self.layers.append(ZonkeyLayer(i,self.layers[i-1]))
 
+        # Appended strictly AFTER self.layers so existing parameter indices stay unchanged and
+        # no recursive aliases appear through previous_layer / stitcher submodules.
+        if bool(getattr(Config, "PARENT_TIME_TOKEN", False)) and num_layers > 1:
+            self.parent_time_tokens = nn.ParameterList([
+                nn.Parameter(torch.zeros(Config.D_MODEL[i], device=Config.DEVICE), requires_grad=True)
+                for i in range(num_layers - 1)
+            ])
+            for i in range(num_layers - 1):
+                self.layers[i]._own_parent_time_token_ref = (self.parent_time_tokens[i],)
+        else:
+            self.parent_time_tokens = None
 
 
-    def assemble(self, level, seq, existence_mask, is_real_inferred):
-        """Windows -> document (1, len, d). With the stitcher: its inferred overlaps and the last
-        window cut at its own existence. Without (Config.STITCHER False): each window's existing
-        positions in order (a window owns the text up to its own end of existence)."""
+
+    def assemble(self, level, seq, existence_mask, is_real_inferred, mode=None):
+        """Windows -> document (1, len, d).
+        mode=None uses Config.STITCHER / Config.ASSEMBLY (rebuild default);
+        mode='stitcher' forces the learned Stitcher; mode='align' forces existence-weighted
+        1..L overlap alignment (including the full-window no-overlap cut c=L)."""
         layer = self.layers[level]
         if layer.k > 1:      # whole children: k tokens each, existence read at each child's start
             seq, is_real_inferred = layer.as_children(seq), is_real_inferred[:, ::layer.k]
             existence_mask = existence_mask[:, ::layer.k]
-        if getattr(Config, "STITCHER", True):
+        if mode is None:
+            use_stitcher = bool(getattr(Config, "STITCHER", True))
+            asm_kind = getattr(Config, "ASSEMBLY", "align")
+        elif mode == "stitcher":
+            use_stitcher = True
+            asm_kind = "align"
+        else:
+            use_stitcher = False
+            asm_kind = mode
+        if use_stitcher:
             doc, _, _ = layer.stitcher(seq, is_real_inferred, torch.tensor([seq.shape[0]], dtype=torch.long, device=seq.device))
             return self._clip_to_last_segment(doc, level, existence_mask)
         n, L = is_real_inferred.shape
         # The last window (never followed) is cut at its existence mask, as the stitcher does.
         last_len = existence_mask[-1].sum().clamp_min(1).long().view(1)
-        if getattr(Config, "ASSEMBLY", "align") == "align" and n > 1:
-            # Windows overlap and their ends are soft where the split was uncertain: cut window i
-            # where window i+1 begins, scored by the probability that window i ends there
-            # (its existence drop) plus how well its next positions match window i+1's first ones.
+        if asm_kind == "align" and n > 1:
+            # Cut window i after c in 1..L items (c = L is full window, zero overlap), scored by
+            # log P(window i ends at c) plus right-existence-weighted normalized cosine overlap.
             e = is_real_inferred.clamp(1e-6, 1.0)
-            drop = torch.cat([e[:, :-1] - e[:, 1:], e[:, -1:]], dim=1).clamp_min(1e-6)   # P(end after position j)
-            log_end = torch.log(drop)                                     # [n, L]: cut after j -> next starts at j+1
+            drop = torch.cat([(e[:, :-1] - e[:, 1:]).clamp_min(1e-6), e[:, -1:]], dim=1)   # [n, L] for c = 1..L
+            log_end = torch.log(drop[:-1])                                                  # [n-1, L]
             m = min(int(getattr(Config, "ASSEMBLY_MATCH_LEN", 4)), L)
-            a = F.normalize(seq[:-1], dim=-1)                             # [n-1, L, d]
-            b = F.normalize(seq[1:, :m], dim=-1)                          # [n-1, m, d]
-            score = torch.zeros(n - 1, L, device=seq.device)
-            for j in range(m):                                            # match of a[s + j] with b[j]
-                sim = (a[:, j:] * b[:, j:j + 1]).sum(-1)                  # start s in [0, L - j)
-                score[:, :L - j] += sim
-            beta = float(getattr(Config, "ASSEMBLY_MATCH_WEIGHT", 2.0))
-            start_score = torch.full((n - 1, L), float("-inf"), device=seq.device)
-            start_score[:, 1:] = log_end[:-1, :-1] + beta * score[:, 1:]   # next window starts at s >= 1
-            cut = start_score.argmax(-1)                                  # [n-1]
+            a = F.normalize(seq[:-1], dim=-1)                                               # [n-1, L, d]
+            b = F.normalize(seq[1:, :m], dim=-1)                                            # [n-1, m, d]
+            w_b = e[1:, :m]                                                                 # [n-1, m]
+            num_sum = torch.zeros(n - 1, L, device=seq.device, dtype=seq.dtype)
+            den_sum = torch.zeros(n - 1, L, device=seq.device, dtype=seq.dtype)
+            for j in range(m):
+                if L - 1 - j > 0:
+                    sim = (a[:, 1 + j:] * b[:, j:j + 1]).sum(-1)                            # c in 1..L-1-j
+                    wj = w_b[:, j:j + 1]
+                    num_sum[:, :L - 1 - j] += wj * sim
+                    den_sum[:, :L - 1 - j] += wj
+            overlap_mean = torch.where(den_sum > 1e-6, num_sum / den_sum.clamp_min(1e-6), torch.zeros_like(num_sum))
+            beta_eff = float(getattr(Config, "ASSEMBLY_MATCH_WEIGHT", 2.0)) * m
+            cut = (log_end + beta_eff * overlap_mean).argmax(-1) + 1                        # [n-1] in 1..L
             lengths = torch.cat([cut, last_len])
         else:
             # A position belongs to this window when its existence is above one half.
@@ -1245,7 +1420,14 @@ class Zonkey(nn.Module):
         self, N, num_diffusion_steps=0, fixed_compressed_vectors=None,
         noise_level=0.0, existance_cutoff=None, lower_diffusion_steps=0,
         lower_t=None, print_children=False, use_self_cond=None,
+        from_parent_for_lower=None, assembly_mode=None,
     ):
+        nl_val = float(noise_level.item()) if torch.is_tensor(noise_level) else float(noise_level)
+        is_gen = (num_diffusion_steps is None) or (int(num_diffusion_steps) > 0) or (nl_val > 0.0) or (fixed_compressed_vectors is None)
+        if from_parent_for_lower is None:
+            from_parent_for_lower = is_gen
+        if assembly_mode is None and is_gen:
+            assembly_mode = getattr(Config, "GEN_ASSEMBLY", None)
         #get initial sequence, 
         initial_seq, existence_mask, is_real_inferred_final =  self.layers[N].generate(
             batch_size=1,
@@ -1255,7 +1437,7 @@ class Zonkey(nn.Module):
             existance_cutoff=existance_cutoff,
             use_self_cond=use_self_cond)
         if self.layers[N].k > 1:
-            doc = self.assemble(N, initial_seq, existence_mask, is_real_inferred_final).squeeze(0)
+            doc = self.assemble(N, initial_seq, existence_mask, is_real_inferred_final, mode=assembly_mode).squeeze(0)
         else:
             doc = initial_seq.squeeze(0)[0:existence_mask.bool().sum().item(),:] # <actual_len,d_model>
         if lower_t is None:
@@ -1269,14 +1451,15 @@ class Zonkey(nn.Module):
                 noise_level=torch.full((doc.shape[0],), float(lower_t), dtype=torch.float32, device=Config.DEVICE),
                 treat_as_noisy=True,
                 num_diffusion_steps=lower_diffusion_steps, # zero here for no refinement by lower layers
-                existance_cutoff=existance_cutoff
+                existance_cutoff=existance_cutoff,
+                use_parent_time_token=bool(from_parent_for_lower),
                 )
             if print_children and N == 0:
                 for child_idx in range(min(3, seq.shape[0])):
                     child_len = int(existence_mask[child_idx].sum().item())
                     print(f"  child {child_idx}: ", end="")
                     self.print_char_sequence(seq[child_idx, :child_len])
-            doc = self.assemble(N, seq, existence_mask, is_real_inferred).squeeze(0)
+            doc = self.assemble(N, seq, existence_mask, is_real_inferred, mode=assembly_mode).squeeze(0)
         self.print_char_sequence(doc[:100])
         return doc
 
@@ -1336,13 +1519,16 @@ class Zonkey(nn.Module):
         fake_negatives = None
         child_spans, child_ids = None, None
         for i in range(len(self.layers)):
+            ctok = (self.parent_time_tokens[i - 1]
+                    if (i > 0 and self.parent_time_tokens is not None and i - 1 < len(self.parent_time_tokens))
+                    else None)
             if Config.USE_GRADIENT_CHECKPOINTING and getattr(Config, "GRADIENT_CHECKPOINT_SCOPE", "all") in ("all", "levels"):
                 if i == 0:
                     denoised, is_real_inferred, compressed, losses, reconstructed_docs, is_real, fake_negatives, child_spans, child_ids = checkpoint(
-                        self.layers[i], token_embeddings, is_real_position, texts, False, None, None, None, use_reentrant=False)
+                        self.layers[i], token_embeddings, is_real_position, texts, False, None, None, None, None, use_reentrant=False)
                 else:
                     _, _, compressed, losses, _, is_real, fake_negatives, child_spans, child_ids = checkpoint(
-                        self.layers[i], compressed, is_real.bool(), None, False, fake_negatives, child_spans, child_ids, use_reentrant=False)
+                        self.layers[i], compressed, is_real.bool(), None, False, fake_negatives, child_spans, child_ids, ctok, use_reentrant=False)
             else:
                 if i == 0:
                     denoised, is_real_inferred, compressed, losses, reconstructed_docs, is_real, fake_negatives, child_spans, child_ids = self.layers[i](
@@ -1350,7 +1536,8 @@ class Zonkey(nn.Module):
                 else:
                     _, _, compressed, losses, _, is_real, fake_negatives, child_spans, child_ids = self.layers[i](
                         compressed, is_real.bool(), fake_negatives=fake_negatives,
-                        child_spans=child_spans, child_ids=child_ids)
+                        child_spans=child_spans, child_ids=child_ids,
+                        child_time_token=ctok)
 
             leveled_compressed.append(compressed)
             leveled_losses.append(losses)

@@ -36,10 +36,13 @@ def main():
     elif str(Config.TEXT_ENCODING).lower() != str(ckpt_enc).lower():
         print(f"warning: param_file sets TEXT_ENCODING={Config.TEXT_ENCODING!r}, checkpoint recorded {ckpt_enc!r}")
     pl = PlZonkey(writer=None).cuda()
+    if pl.can_migrate_parent_time_tokens(ck):
+        pl.migrate_checkpoint_for_parent_time_tokens(ck)
     missing, unexpected = pl.load_state_dict(ck["state_dict"], strict=False)
-    if missing or unexpected:
-        print(f"warning: {len(missing)} missing / {len(unexpected)} unexpected tensors "
-              f"(is {args.param_file} the config this checkpoint was trained with?)")
+    if unexpected:
+        raise RuntimeError(f"Checkpoint has {len(unexpected)} unexpected keys (first 3: {unexpected[:3]})")
+    if missing:
+        print(f"warning: {len(missing)} missing tensors (first 3: {missing[:3]})")
     if args.no_ema or ck.get("ema_state") is None:
         pl._ema = None      # the weights themselves (an ema_to_weights.py checkpoint holds the EMA as weights)
     elif not pl.load_ema_state(ck["ema_state"]):

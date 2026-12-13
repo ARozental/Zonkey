@@ -161,10 +161,10 @@ class SinusoidalPositionalEncoding(nn.Module):
         # Add positional encodings to input (preserve x.dtype under autocast)
         return (x.float() + pos_enc).to(x.dtype)
 
-if Config.POS == "rope":
-    POS = RotaryPositionalEncoding
-else:
-    POS = SinusoidalPositionalEncoding
+def _make_pos_encoding(d_head: int, max_seq_len: int) -> nn.Module:
+    if str(getattr(Config, "POS", "sinusoidal")).lower() == "rope":
+        return RotaryPositionalEncoding(d_head, max_seq_len)
+    return SinusoidalPositionalEncoding(d_head, max_seq_len)
 
 class DecoderAttention(nn.Module):
     """Multi-head attention with RoPE, optional soft existence masking, and KV cache support."""
@@ -182,7 +182,7 @@ class DecoderAttention(nn.Module):
         self.W_qkv = nn.Linear(d_model, 3 * d_model)
         self.W_o = nn.Linear(d_model, d_model)
         
-        self.pos = POS(self.d_k, max_seq_len)
+        self.pos = _make_pos_encoding(self.d_k, max_seq_len)
         self.q_pos = torch.arange(max_seq_len+5, device=Config.DEVICE) #+5 to time and compressed vectors, we can get it from config later
         self.k_pos = torch.arange(max_seq_len+5, device=Config.DEVICE)
         self.register_buffer('ones', torch.ones(1,1,device=Config.DEVICE))
@@ -326,7 +326,7 @@ class ProbabilisticAttention(nn.Module):
         self.W_o = nn.Linear(d_model, d_model)
         
         # Rotary positional encoding
-        self.pos = POS(self.d_k, max_seq_len)
+        self.pos = _make_pos_encoding(self.d_k, max_seq_len)
         self.q_pos = torch.arange(max_seq_len+5, device=Config.DEVICE) #+5 to time and compressed vectors, we can get it from config later
         self.k_pos = torch.arange(max_seq_len+5, device=Config.DEVICE)
         self.register_buffer('ones', torch.ones(1,1,device=Config.DEVICE))
@@ -606,7 +606,7 @@ class EfficientLocalAttention(nn.Module):
         self.out_proj = nn.Linear(d_model, d_model)
         self.dropout = nn.Dropout(dropout)
         
-        self.pos = POS(self.d_head, max_seq_len)
+        self.pos = _make_pos_encoding(self.d_head, max_seq_len)
 
         if Config.GATED_ATTENTION:
             self.gate_proj = nn.Linear(d_model, self.n_heads * self.d_head)

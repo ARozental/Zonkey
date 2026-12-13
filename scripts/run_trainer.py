@@ -40,10 +40,11 @@ def run_training(args):
     ckpt_path = None
     resume_trainer_state = False
     if args.resume:
-        ckpt_path = Path(args.resume).expanduser()
+        resumed_path = os.environ.get("ZONKEY_MIGRATED_RESUME_CKPT") or args.resume
+        ckpt_path = Path(resumed_path).expanduser()
         if not ckpt_path.exists():
             raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
-        checkpoint = torch.load(str(ckpt_path), map_location="cpu")
+        checkpoint = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
         ckpt_enc = checkpoint.get("text_encoding", "latin1")
         if str(getattr(Config, "TEXT_ENCODING", "latin1")).lower() != str(ckpt_enc).lower():
             print(f"WARNING: Config.TEXT_ENCODING is {Config.TEXT_ENCODING!r} while checkpoint recorded {ckpt_enc!r}")
@@ -60,11 +61,35 @@ def run_training(args):
         state_dict = checkpoint.get("state_dict", checkpoint)
         model = PlZonkey(writer=tb_writer)
         # A full (optimizer-state) resume needs the exact same parameters and a loadable or
-        # remappable optimizer group layout; otherwise fall back to a weights-only resume.
+        # remappable optimizer group layout; if the ONLY difference is newly enabled zero-init
+        # parent_time_tokens, losslessly migrate the checkpoint once so all ranks preserve 100%
+        # of NorMuon, AdamW, EMA, and trainer state.
         model_keys = set(model.state_dict().keys())
         own_state = model.state_dict()
         same_params = (set(state_dict.keys()) == model_keys
                        and all(tuple(state_dict[k].shape) == tuple(own_state[k].shape) for k in model_keys))
+        if not same_params and optimizer_compatible and model.can_migrate_parent_time_tokens(checkpoint):
+            import time as _time
+            migrated_path = ckpt_path.parent / f"{ckpt_path.stem}.parent_tok_migrated.ckpt"
+            if local_rank == 0:
+                model.migrate_checkpoint_for_parent_time_tokens(checkpoint)
+                tmp_mig = ckpt_path.parent / f".{ckpt_path.stem}.parent_tok_migrated.tmp.{os.getpid()}"
+                torch.save(checkpoint, str(tmp_mig))
+                os.replace(str(tmp_mig), str(migrated_path))
+                os.environ["ZONKEY_MIGRATED_RESUME_CKPT"] = str(migrated_path)
+                print(f"Migrated {ckpt_path.name} -> {migrated_path.name} with zero-init parent_time_tokens "
+                      f"(100% optimizer + EMA + trainer state preserved)")
+            else:
+                for _ in range(600):
+                    if migrated_path.exists():
+                        break
+                    _time.sleep(0.1)
+                checkpoint = torch.load(str(migrated_path), map_location="cpu", weights_only=False)
+            ckpt_path = migrated_path
+            state_dict = checkpoint.get("state_dict", checkpoint)
+            optimizer_states = checkpoint.get("optimizer_states", [])
+            same_params = (set(state_dict.keys()) == model_keys
+                           and all(tuple(state_dict[k].shape) == tuple(own_state[k].shape) for k in model_keys))
         if optimizer_compatible and same_params:
             optimizer_compatible = model.can_load_or_remap_optimizer_state(optimizer_states)
         weights_only = getattr(args, 'load_weights_only', False) or not optimizer_compatible or not same_params

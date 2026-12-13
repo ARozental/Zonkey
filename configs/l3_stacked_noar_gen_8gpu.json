@@ -156,6 +156,15 @@
         1.0,
         1.0
     ],
+    "PARENT_TIME_TOKEN": true,
+    "TERMINAL_INTERFACE_WEIGHT": [
+        0.0,
+        1.0,
+        1.0
+    ],
+    "TERMINAL_INTERFACE_WINDOWS": 32,
+    "TERMINAL_INTERFACE_MAX_T": 0.2,
+    "GEN_ASSEMBLY": "align",
     "INTERFACE_CONSISTENCY_SAMPLES": 128,
     "EXISTS_WEIGHT": [
         0.5,
