@@ -115,6 +115,29 @@ def test_fork_config_changes_only_intended_keys():
     print("fork config: only intended dirty-pass, LR-split, and sampler keys differ from clean-no-ar")
 
 
+def test_l2_2gpu_baseline_config_matches_l3_slice():
+    l2_path = os.path.join(os.path.dirname(FORK_CONFIG), "l2_stacked_noar_gen_2gpu.json")
+    l3 = json.load(open(FORK_CONFIG))
+    l2 = json.load(open(l2_path))
+    assert set(l3.keys()) == set(l2.keys()), f"Key mismatch: {set(l3) ^ set(l2)}"
+    diffs = {}
+    for k, v3 in l3.items():
+        v2 = l2[k]
+        if isinstance(v3, list) and len(v3) == 3 and k != "MAX_DOC_LENGTHS":
+            assert v2 == v3[:2], f"Per-level slice mismatch on {k}: {v2} vs {v3[:2]}"
+        elif k == "MAX_DOC_LENGTHS":
+            assert v2 == v3[:3], f"MAX_DOC_LENGTHS mismatch: {v2} vs {v3[:3]}"
+        elif v2 != v3:
+            diffs[k] = (v3, v2)
+    assert diffs == {
+        "AGENT_LEVELS": (3, 2),
+        "NUM_GPUS": (8, 2),
+        "LR_DECAY_STEPS": (200000, 60000),
+        "MAX_STEPS": (200000, 60000),
+    }, diffs
+    print("l2 2gpu baseline config: exact 2-level slice of l3_stacked_noar_gen_8gpu")
+
+
 def test_dirty_extra_negatives_and_path_weight_combine():
     from losses.reconstruction import calculate_reconstruction_loss
     torch.manual_seed(11)
@@ -438,6 +461,7 @@ def test_hybrid_sample_ode_below_t():
 
 if __name__ == "__main__":
     test_fork_config_changes_only_intended_keys()
+    test_l2_2gpu_baseline_config_matches_l3_slice()
     test_dirty_extra_negatives_and_path_weight_combine()
     test_dirty_flow_gate_and_compressor_freeze()
     test_dirty_interface_loss_and_extra_prefix_routing()
