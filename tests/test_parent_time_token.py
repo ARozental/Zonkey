@@ -316,6 +316,17 @@ def test_align_assembly_full_window_and_right_existence():
         doc_full = m.assemble(1, seq, em, isr, mode="align")
         assert doc_full.shape == (1, 2 * L, D), f"Expected full 2*L={2*L} when c=L wins, got {doc_full.shape}"
 
+        # Case 1b (R4 den_sum.clamp_min(2.0) regression): window 0 is completely full (e = 0.999)
+        # AND its final item happens to equal window 1's first item (1-item coincidental boundary match,
+        # e.g. both have a space). A single matching item (den_sum <= 1.0) gets overlap_mean <= 0.5,
+        # which cannot override log(0.999) - log(1e-6) = 13.82 -> c = L still wins (no false trim)!
+        seq_1match = seq.clone()
+        seq_1match[1, 0] = seq_1match[0, -1]
+        doc_no_false_trim = m.assemble(1, seq_1match, em, isr, mode="align")
+        assert doc_no_false_trim.shape == (1, 2 * L, D), (
+            f"1-item boundary match on full window falsely trimmed {doc_no_false_trim.shape} != {(1, 2 * L, D)}"
+        )
+
         # Case 2: window 0 ends after c = 3 items, and positions 3..5 overlap identically with window 1's 0..2
         seq2 = F.normalize(torch.randn(2, L, D), dim=-1)
         seq2[1, :3] = seq2[0, 3:6]
@@ -444,10 +455,119 @@ def test_lossless_parent_time_token_checkpoint_migration():
         _restore(keep)
 
 
+def test_terminal_lower_share_weight_and_exact_occurrence_gate():
+    from models.zonkey import Zonkey, aggregate_leveled_losses, aggregate_progress
+    keep = _keep()
+    try:
+        _small_l3_config()
+        Config.PARENT_TIME_TOKEN = False
+        Config.TERMINAL_LOWER_SHARE_WEIGHT = True
+        Config.TERMINAL_INTERFACE_WEIGHT = [0.0, 1.0, 1.0]
+        Config.TERMINAL_INTERFACE_WINDOWS = 6
+        Config.TERMINAL_INTERFACE_MAX_T = 1.0
+        torch.manual_seed(91)
+        m = Zonkey()
+
+        # 1. Exact source-occurrence gate (R2) on L1 -> L0:
+        #    Bank holds TWO distinct occurrences (rows 0 and 1) with the SAME content id 42 ("the").
+        #    True slot points to row 0 (target_bank_row = 0), with owned_len = 3 and positive tail share on 3..L0-1.
+        layer1 = m.layers[1]
+        L0 = Config.MAX_SEQ_LENGTHS[0]
+        W1, L1, D1 = 2, Config.MAX_SEQ_LENGTHS[1], Config.D_MODEL[1]
+        n_c1 = L1 // layer1.k
+        child_dim = layer1.k * D1
+        code_occ0 = F.normalize(torch.randn(1, child_dim), dim=-1)
+        code_occ1 = F.normalize(torch.randn(1, child_dim), dim=-1)
+        bank_codes = torch.cat([code_occ0, code_occ1], dim=0)
+        bank_ids = torch.tensor([42, 42], dtype=torch.long)
+
+        low_share = torch.zeros(W1, n_c1, L0)
+        low_share[:, :, :3] = 0.99
+        low_share[:, :, 3:6] = 0.05   # non-zero continuation tail share beyond owned_len = 3
+        low_owned = torch.full((W1, n_c1), 3, dtype=torch.long)
+        tgt_ids = torch.full((W1, n_c1), 42, dtype=torch.long)
+        tgt_row = torch.zeros(W1, n_c1, dtype=torch.long)   # exact occurrence is bank row 0
+        pos_w = torch.ones(W1, n_c1)
+        true_ch = (code_occ0.view(1, 1, child_dim).expand(W1, n_c1, child_dim) * m.layers[0].upwards_norm).clone()
+
+        bank_r2 = {
+            "codes": bank_codes,
+            "ids": bank_ids,
+            "target_ids": tgt_ids,
+            "target_bank_row": tgt_row,
+            "lower_share": low_share,
+            "lower_owned_len": low_owned,
+        }
+
+        # Subcase A: emitted code is nearest to row 0 (exact_occ == 1, right_pick == 1) -> tail share > 0
+        pred_exact = true_ch.clone()
+        torch.manual_seed(105)
+        loss_exact, _, met_exact = layer1.calculate_interface_consistency_loss(
+            pred_exact, true_ch, pos_w, bank=bank_r2, train_parent=False, train_child=True,
+            use_lower_share_weight=True,
+        )
+        assert float(met_exact["metric_interface_right_pick"]) == 1.0
+        assert float(met_exact["metric_interface_exact_occ"]) == 1.0
+        assert float(met_exact["metric_interface_tail_eligible_share"]) > 0.01
+
+        # Zeroing the tail share changes loss_exact when exact_occ == 1 (proving tail is supervised!)
+        low_share_notail = low_share.clone()
+        low_share_notail[:, :, 3:] = 0.0
+        bank_notail = dict(bank_r2, lower_share=low_share_notail)
+        torch.manual_seed(105)
+        loss_exact_notail, _, _ = layer1.calculate_interface_consistency_loss(
+            pred_exact, true_ch, pos_w, bank=bank_notail, train_parent=False, train_child=True,
+            use_lower_share_weight=True,
+        )
+        assert not torch.allclose(loss_exact.detach(), loss_exact_notail.detach(), atol=1e-7), (
+            "tail positions must carry non-zero loss weight when exact_occ == 1"
+        )
+
+        # Subcase B: emitted code is nearest to row 1 (SAME content id 42 -> right_pick == 1,
+        # but different occurrence -> exact_occ == 0) -> tail share MUST be masked to 0!
+        pred_other_occ = (code_occ1.view(1, 1, child_dim).expand(W1, n_c1, child_dim) * m.layers[0].upwards_norm).clone()
+        torch.manual_seed(106)
+        loss_other, _, met_other = layer1.calculate_interface_consistency_loss(
+            pred_other_occ, true_ch, pos_w, bank=bank_r2, train_parent=False, train_child=True,
+            use_lower_share_weight=True,
+        )
+        torch.manual_seed(106)
+        loss_other_notail, _, _ = layer1.calculate_interface_consistency_loss(
+            pred_other_occ, true_ch, pos_w, bank=bank_notail, train_parent=False, train_child=True,
+            use_lower_share_weight=True,
+        )
+        assert float(met_other["metric_interface_right_pick"]) == 1.0
+        assert float(met_other["metric_interface_exact_occ"]) == 0.0
+        assert float(met_other["metric_interface_tail_eligible_share"]) == 0.0
+        assert torch.allclose(loss_other.detach(), loss_other_notail.detach(), atol=1e-7), (
+            "tail positions must receive strictly 0 weight when nearest bank row is a different occurrence"
+        )
+
+        # 2. End-to-end 3-level forward/backward with R2 + R3 (PARENT_TIME_TOKEN=False) + R5 upper metrics
+        batch = _batch(3)
+        m.train()
+        torch.manual_seed(107)
+        _, losses = m.forward(batch)
+        for lv in (1, 2):
+            assert "metric_terminal_interface_exact_occ" in losses[lv]
+            assert "metric_terminal_interface_tail_eligible_share" in losses[lv]
+        # R5 upper-interface vocab diagnostics on level 2
+        assert "metric_child_unit_admitted" in losses[2]
+        tot, _ = aggregate_leveled_losses(losses)
+        prog, _ = aggregate_progress(losses)
+        assert torch.isfinite(tot) and torch.isfinite(prog)
+        m.zero_grad(set_to_none=True)
+        tot.backward()
+        print("terminal lower share weight (R2) + exact-occurrence tail gate + R5 upper diagnostics verified")
+    finally:
+        _restore(keep)
+
+
 if __name__ == "__main__":
     test_runtime_pos_encoding_selection()
     test_interface_vocab_ce_deduplication()
     test_parent_time_tokens_routing_and_terminal_loss()
     test_align_assembly_full_window_and_right_existence()
     test_lossless_parent_time_token_checkpoint_migration()
+    test_terminal_lower_share_weight_and_exact_occurrence_gate()
     print("ALL PARENT-TIME-TOKEN & ALIGN-ASSEMBLY TESTS PASSED")

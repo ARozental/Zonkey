@@ -8,6 +8,7 @@ from typing import Tuple, Optional
 import math
 import torch.nn.functional as F
 from losses.reconstruction import calculate_reconstruction_loss,calculate_token_loss,gathered_dot
+from models.edit_negatives import make_edit_negatives
 from utils.helper_functions import calculate_mean_similarity,expected_l2_norm,calculate_spherical_uniformity_loss,compute_improved_coverage_loss,arc_cosine_similarity_seq,compute_isotropy_loss
 from splitter.segment_splitter import SegmentSplitter, child_tokens
 from splitter.stitcher import Stitcher
@@ -1177,8 +1178,11 @@ class ZonkeyLayer(nn.Module):
                 metric_out=progress, metric_sample_weight=progress_weight)
         else:
             extra_neg_sim = None
+            n_edit_neg = 0
             if extra_negatives is not None:
                 extra_neg_sim = self._extra_negative_sims(den_c, share_c, extra_negatives)
+                if extra_negatives.get("edit_codes") is not None:
+                    n_edit_neg = int(extra_negatives["edit_codes"].shape[2])
             reconstruction_loss, _ = calculate_reconstruction_loss(
                 denoised=den_c,
                 is_real_inferred=real_c,
@@ -1189,6 +1193,7 @@ class ZonkeyLayer(nn.Module):
                 noise_level=noise_level, regression_power=Config.REGRESSION_T_POWER,
                 sample_weight=sample_weight,
                 extra_neg_sim=extra_neg_sim,
+                num_edit_negatives=n_edit_neg,
                 metric_out=progress, metric_sample_weight=progress_weight,
                 source_ids=slot_source_ids(pos_c))
 
@@ -1448,6 +1453,13 @@ class ZonkeyLayer(nn.Module):
                 ok = (torch.cat(top_vals) > -1.5) & ((tgt >= 0) & (share.reshape(-1) > 0)).unsqueeze(1)
             mined = gathered_dot(d_n, bank, top)                   # gradient to the prediction only
             cols.append(torch.where(ok, mined, torch.full_like(mined, -1.0)))
+        edit_codes = extra.get("edit_codes")
+        if edit_codes is not None:
+            k_ed = edit_codes.shape[2]
+            e_n = edit_codes.reshape(B * L, k_ed, D).detach().to(d_n.dtype)
+            ecos = (d_n.unsqueeze(1) * e_n).sum(-1)
+            eok = extra["edit_valid"].reshape(B * L, k_ed) & (share.reshape(-1, 1) > 0)
+            cols.append(torch.where(eok, ecos, torch.full_like(ecos, -1.0)))
         if not cols:
             return None
         return torch.cat(cols, dim=-1).reshape(B, L, -1)
@@ -1634,6 +1646,7 @@ class ZonkeyLayer(nn.Module):
         train_child: bool = True,
         train_parent: bool = True,
         child_time_token: Optional[torch.Tensor] = None,
+        use_lower_share_weight: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, dict]:
         """Make this level's predicted child codes decode like the real child codes.
 
@@ -1705,10 +1718,16 @@ class ZonkeyLayer(nn.Module):
                 p = (probs * same.to(probs.dtype)).sum(-1).clamp(0.0, 1.0)
                 nearest = cos_bank.masked_fill(empty, -2.0).argmax(-1)
                 right_pick = ((bank["ids"][nearest] == tgt_ids) & (tgt_ids >= 0)).to(p.dtype)
+                if "target_bank_row" in bank:
+                    tgt_bank_row = bank["target_bank_row"].reshape(-1)[sample_indices]
+                    exact_occ = (nearest == tgt_bank_row) & (tgt_bank_row >= 0) & (right_pick > 0.5)
+                else:
+                    exact_occ = right_pick > 0.5
             else:
                 p = torch.ones(num_samples, device=predicted.device)
                 right_pick = torch.ones(num_samples, device=predicted.device)
                 nearest = None
+                exact_occ = torch.ones(num_samples, dtype=torch.bool, device=predicted.device)
             for suffix, m in groups:
                 if bool(m.any()):
                     metrics["metric_interface_p" + suffix] = p[m].mean().detach()
@@ -1778,6 +1797,23 @@ class ZonkeyLayer(nn.Module):
         content_weight = teacher_real * keep
         child_keep = (child_teacher_real > 0.1).to(child_teacher_real.dtype)
         child_content_weight = child_teacher_real * child_keep
+        if (use_lower_share_weight and not snap and bank is not None
+                and "lower_share" in bank and "lower_owned_len" in bank):
+            with torch.no_grad():
+                low_share = bank["lower_share"].reshape(-1, bank["lower_share"].shape[-1])[sample_indices].to(child_teacher_real.dtype)
+                low_owned = bank["lower_owned_len"].reshape(-1)[sample_indices]
+                tok_idx = torch.arange(low_share.shape[1], device=low_share.device).unsqueeze(0)
+                in_owned_tok = tok_idx < low_owned.unsqueeze(1)
+                allow_pos = in_owned_tok | exact_occ.unsqueeze(1)
+                child_content_weight = low_share * allow_pos.to(low_share.dtype)
+                for suffix, m in groups:
+                    if bool(m.any()):
+                        metrics["metric_interface_exact_occ" + suffix] = exact_occ[m].float().mean().detach()
+                        cw_m = child_content_weight[m]
+                        tail_m = (~in_owned_tok[m]).to(cw_m.dtype)
+                        metrics["metric_interface_tail_eligible_share" + suffix] = (
+                            (cw_m * tail_m).sum() / cw_m.sum().clamp_min(Config.EPS)
+                        ).detach()
         final_sequence, final_real = child_passes[-1][0].detach(), child_passes[-1][1].detach()
         if lower.level == 0:
             table = F.normalize(lower.previous_layer.weight.detach(), p=2, dim=-1)
@@ -1838,6 +1874,10 @@ class ZonkeyLayer(nn.Module):
                     if bool(words05_m.any()):
                         metrics["metric_child_word_acc_cut05" + suffix] = word_ok05[words05_m].float().mean().detach()
                         metrics["metric_child_bytes_acc_cut05" + suffix] = bytes_ok05[words05_m].float().mean().detach()
+                    rp_m = m & (right_pick > 0.5)
+                    if bool(rp_m.any()):
+                        stop_err05 = ((student_real > 0.5).sum(-1) - keep05.sum(-1)).abs().float()
+                        metrics["metric_child_stop_err_cut05" + suffix] = stop_err05[rp_m].mean().detach()
                     # The share of the teacher's words the confidence filter admits to the word metric.
                     has_word = keep.bool().any(-1) & m
                     if bool(has_word.any()):
@@ -1888,12 +1928,12 @@ class ZonkeyLayer(nn.Module):
                 teacher_sequence = lower.as_children(teacher_sequence)
                 content_weight = content_weight[:, ::lower.k]
                 teacher_real = teacher_real[:, ::lower.k]
+                child_content_weight = child_content_weight[:, ::lower.k]
                 if snap:
                     child_teacher_sequence = lower.as_children(child_teacher_sequence)
-                    child_content_weight = child_content_weight[:, ::lower.k]
                     child_teacher_real = child_teacher_real[:, ::lower.k]
                 else:
-                    child_teacher_sequence, child_content_weight, child_teacher_real = teacher_sequence, content_weight, teacher_real
+                    child_teacher_sequence, child_teacher_real = teacher_sequence, teacher_real
                 final_sequence, final_real = lower.as_children(final_sequence), final_real[:, ::lower.k]
             student_passes, child_passes = student_list, child_list
             student_sequence, student_real = student_passes[0]
@@ -1921,6 +1961,10 @@ class ZonkeyLayer(nn.Module):
                     w_m = content_weight * m[:, None].to(content_weight.dtype)
                     if bool(m.any()):
                         metrics["metric_child_cos" + suffix] = ((cos * w_m).sum() / w_m.sum().clamp_min(Config.EPS)).detach()
+                metrics.update(self._interface_vocab_metrics(
+                    lower, student_sequence.detach(), student_real.detach(),
+                    teacher_sequence, teacher_real, right_pick, groups,
+                ))
                 if n_pass > 1:
                     final_cos = F.cosine_similarity(final_sequence, teacher_sequence, dim=-1)
                     metrics["metric_child_cos_final"] = ((final_cos * content_weight).sum() / content_weight.sum().clamp_min(Config.EPS)).detach()
@@ -1991,6 +2035,85 @@ class ZonkeyLayer(nn.Module):
             return weighted, (ce.detach() * w).sum() / denom
         return weighted
 
+    @staticmethod
+    @torch.no_grad()
+    def _interface_vocab_metrics(lower, student_sequence: torch.Tensor, student_real: torch.Tensor,
+                                 teacher_sequence: torch.Tensor, teacher_real: torch.Tensor,
+                                 right_pick: torch.Tensor, groups) -> dict:
+        """Upper-interface (lower.level >= 1) grandchild class, unit, stop, and continuation-tail
+        agreement diagnostics mirroring the level-0 character/word/tail diagnostics."""
+        out = {}
+        V = lower._last_doc_codes
+        V_ids = lower._last_doc_ids
+        grand = lower.previous_layer
+        if V is None or V_ids is None:
+            return out
+        if grand is not None and getattr(grand, "_drifting_queue_ids", None) is not None:
+            V = torch.cat([V, grand._drifting_queue.to(V.dtype)], dim=0)
+            V_ids = torch.cat([V_ids, grand._drifting_queue_ids], dim=0)
+        if V.shape[0] == 0 or not bool((V_ids >= 0).any()):
+            return out
+        n, L, D = student_sequence.shape
+        V = F.normalize(V.detach().float(), p=2, dim=-1)
+        empty = V_ids[None, :] < 0
+        t_n = F.normalize(teacher_sequence.reshape(n * L, D).float(), p=2, dim=-1)
+        t_cos = t_n @ V.t()
+        teacher_ids = V_ids[t_cos.masked_fill(empty, -2.0).argmax(-1)]
+        t_logits = 2 * torch.atanh(t_cos.clamp(-1 + 1e-6, 1 - 1e-6)).masked_fill(empty, float("-inf"))
+        t_probs = torch.softmax(t_logits, dim=-1)
+        same_t = (V_ids[None, :] == teacher_ids[:, None]) & (teacher_ids[:, None] >= 0)
+        teacher_prob = (t_probs * same_t.to(t_probs.dtype)).sum(-1).reshape(n, L)
+        teacher_ids = teacher_ids.reshape(n, L)
+
+        s_n = F.normalize(student_sequence.reshape(n * L, D).float(), p=2, dim=-1)
+        student_ids = V_ids[(s_n @ V.t()).masked_fill(empty, -2.0).argmax(-1)].reshape(n, L)
+
+        keep_b = teacher_real > 0.1
+        conf_t = (teacher_ids >= 0) & (teacher_prob >= 0.5)
+        kept = keep_b & conf_t
+        correct = (student_ids == teacher_ids) & kept
+        units = kept.any(-1) & (kept == keep_b).all(-1)
+        same_length = ((student_real > 0.1) == keep_b).all(-1)
+        unit_ok = ((student_ids == teacher_ids) | ~kept).all(-1) & same_length
+
+        keep05 = teacher_real > 0.5
+        kept05 = keep05 & conf_t
+        units05 = kept05.any(-1) & (kept05 == keep05).all(-1)
+        same_length05 = ((student_real > 0.5) == keep05).all(-1)
+        items_ok05 = ((student_ids == teacher_ids) | ~kept05).all(-1)
+        unit_ok05 = items_ok05 & same_length05
+        stop_err05 = ((student_real > 0.5).sum(-1) - keep05.sum(-1)).abs().float()
+
+        for suffix, m in groups:
+            kept_m = kept & m[:, None]
+            if bool(kept_m.any()):
+                out["metric_child_item_acc" + suffix] = (correct[m].sum() / kept_m.sum()).float().detach()
+            units_m = units & m
+            if bool(units_m.any()):
+                out["metric_child_unit_acc" + suffix] = unit_ok[units_m].float().mean().detach()
+            units05_m = units05 & m & (right_pick > 0.5)
+            if bool(units05_m.any()):
+                out["metric_child_unit_acc_cut05" + suffix] = unit_ok05[units05_m].float().mean().detach()
+                out["metric_child_items_acc_cut05" + suffix] = items_ok05[units05_m].float().mean().detach()
+            rp_m = m & (right_pick > 0.5)
+            if bool(rp_m.any()):
+                out["metric_child_stop_err_cut05" + suffix] = stop_err05[rp_m].mean().detach()
+            has_unit = keep_b.any(-1) & m
+            if bool(has_unit.any()):
+                out["metric_child_unit_admitted" + suffix] = (units_m.sum() / has_unit.sum()).float().detach()
+
+        n_keep = keep_b.sum(-1)
+        rows_t = torch.arange(n, device=keep_b.device)
+        for name, off in (("1", 0), ("3", 2)):
+            at = (n_keep + off).clamp(max=L - 1)
+            ok_t = (n_keep > 0) & (n_keep + off < L) & conf_t[rows_t, at]
+            hit_t = student_ids[rows_t, at] == teacher_ids[rows_t, at]
+            for suffix, m in groups:
+                ok_m = ok_t & m
+                if bool(ok_m.any()):
+                    out["metric_child_tail_acc_" + name + suffix] = ((hit_t & ok_m).sum() / ok_m.sum()).float().detach()
+        return out
+
     @torch._dynamo.disable(recursive=False)
     def calculate_terminal_interface_loss(
         self,
@@ -2041,6 +2164,11 @@ class ZonkeyLayer(nn.Module):
                     "ids": bank["ids"],
                     "target_ids": bank["target_ids"][win_idx],
                 }
+                if "target_bank_row" in bank:
+                    sub_bank["target_bank_row"] = bank["target_bank_row"][win_idx]
+                    sub_bank["lower_share"] = bank["lower_share"][win_idx]
+                    sub_bank["lower_owned_len"] = bank["lower_owned_len"][win_idx]
+        use_low_share = bool(getattr(Config, "TERMINAL_LOWER_SHARE_WEIGHT", False))
         seq_loss, ex_loss, raw_metrics = self.calculate_interface_consistency_loss(
             pred_children,
             true_children,
@@ -2051,6 +2179,7 @@ class ZonkeyLayer(nn.Module):
             train_child=True,
             train_parent=False,
             child_time_token=child_time_token,
+            use_lower_share_weight=use_low_share,
         )
         if child_time_token is not None:
             seq_loss = seq_loss + child_time_token.sum() * 0.0
@@ -2059,6 +2188,72 @@ class ZonkeyLayer(nn.Module):
             if mk.startswith("metric_"):
                 out_metrics["metric_terminal_" + mk[len("metric_"):]] = mv
         return seq_loss, ex_loss, out_metrics
+
+    @torch._dynamo.disable(recursive=False)
+    def _build_edit_bank(
+        self,
+        all_sentence_vectors: torch.Tensor,
+        is_real_inferred: torch.Tensor,
+        all_p_exist_share: torch.Tensor,
+        all_bos_starts: torch.Tensor,
+        all_owned_end: torch.Tensor,
+        all_tokens: Optional[torch.Tensor],
+        child_ids: Optional[torch.Tensor],
+        original_position: torch.Tensor,
+        num_sentences_per_doc: torch.Tensor,
+        mlm_only: bool,
+    ) -> None:
+        any_edit = (bool(getattr(Config, "DIRTY_EDIT_NEGATIVES", False))
+                    or bool(getattr(Config, "CLEAN_EDIT_NEGATIVES", False)))
+        if (self.training and not mlm_only and any_edit
+                and self.level < Config.AGENT_LEVELS - 1):
+            self._edit_bank = make_edit_negatives(
+                self,
+                all_sentence_vectors,
+                is_real_inferred,
+                all_p_exist_share,
+                all_bos_starts,
+                all_owned_end,
+                all_tokens,
+                child_ids,
+                original_position,
+                num_sentences_per_doc,
+                limit=int(getattr(Config, "EDIT_NEGATIVES_LIMIT", 256)),
+                count=int(getattr(Config, "EDIT_NEGATIVES_K", 2)),
+                lower=getattr(self.previous_layer, "_edit_bank", None),
+            )
+        else:
+            self._edit_bank = None
+
+    @torch._dynamo.disable(recursive=False)
+    def _gather_edit_bank(
+        self,
+        original_position: Optional[torch.Tensor],
+        child_ids: Optional[torch.Tensor],
+        target_ids: Optional[torch.Tensor],
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        any_edit = (bool(getattr(Config, "DIRTY_EDIT_NEGATIVES", False))
+                    or bool(getattr(Config, "CLEAN_EDIT_NEGATIVES", False)))
+        if self.level == 0 or original_position is None or not any_edit:
+            return None, None
+        eb = getattr(self.previous_layer, "_edit_bank", None)
+        if eb is None or eb.codes.numel() == 0:
+            return None, None
+        with torch.no_grad():
+            doc_e = original_position[:, ::self.k, 0]
+            raw_p = original_position[:, ::self.k, 1]
+            cpos_e = raw_p // self.k
+            in_eb = ((doc_e >= 0) & (doc_e < eb.codes.shape[0])
+                     & (cpos_e >= 0) & (cpos_e < eb.codes.shape[1]))
+            if self.k > 1 and child_ids is not None:
+                in_eb = in_eb & (raw_p >= 0) & (raw_p + self.k <= child_ids.shape[1])
+            if target_ids is not None:
+                in_eb = in_eb & (target_ids >= 0)
+            doc_ec = doc_e.clamp(0, eb.codes.shape[0] - 1)
+            cpos_ec = cpos_e.clamp(0, eb.codes.shape[1] - 1)
+            edit_codes = eb.codes[doc_ec, cpos_ec].detach()
+            edit_valid = eb.valid[doc_ec, cpos_ec].detach() & in_eb.unsqueeze(-1)
+            return edit_codes, edit_valid
 
     
     @torch.no_grad()
@@ -2561,18 +2756,20 @@ class ZonkeyLayer(nn.Module):
         # true child (-1 where there is none).
         bank = None
         extra_negatives = None
+        edit_codes, edit_valid = None, None
+        target_ids = None
         if self.level > 0 and child_ids is not None:
             with torch.no_grad():
                 if self._child_level is not None:
                     # k > 1: the bank holds whole child codes (the interface compares children)
                     c_codes, c_real, c_ids = self._child_level
-                    real_c = c_real.bool()
-                    bank_codes = F.normalize(c_codes[real_c].detach().float(), p=2, dim=-1)
-                    bank_ids = c_ids[real_c]
+                    real_grid = c_real.bool()
+                    bank_codes = F.normalize(c_codes[real_grid].detach().float(), p=2, dim=-1)
+                    bank_ids = c_ids[real_grid]
                 else:
-                    real_doc = is_real_doc_position_boolean.bool()
-                    bank_codes = F.normalize(doc_sequences[real_doc].detach().float(), p=2, dim=-1)
-                    bank_ids = child_ids[real_doc]
+                    real_grid = is_real_doc_position_boolean.bool()
+                    bank_codes = F.normalize(doc_sequences[real_grid].detach().float(), p=2, dim=-1)
+                    bank_ids = child_ids[real_grid]
                 lower = self.previous_layer
                 # Whole queue buffer; unfilled slots carry id -1 and are masked where used. A
                 # slice by the fill count made torch.compile recompile this frame every step
@@ -2586,7 +2783,32 @@ class ZonkeyLayer(nn.Module):
                 target_ids = torch.where(in_range, target_ids, torch.full_like(target_ids, -1))
                 if self.k > 1:   # token id -> its child's id, one per child slot
                     target_ids = torch.where(target_ids >= 0, target_ids // self.k, target_ids)[:, ::self.k]
-            bank = {"codes": bank_codes, "ids": bank_ids, "target_ids": target_ids}
+
+                flat_real = real_grid.reshape(-1)
+                bank_row_grid = torch.where(
+                    flat_real,
+                    flat_real.long().cumsum(0) - 1,
+                    torch.full_like(flat_real, -1, dtype=torch.long),
+                ).view_as(real_grid)
+                doc_slot = original_position[:, ::self.k, 0]
+                raw_slot_p = original_position[:, ::self.k, 1]
+                cpos_slot = raw_slot_p // self.k
+                in_grid = ((doc_slot >= 0) & (doc_slot < real_grid.shape[0])
+                           & (cpos_slot >= 0) & (cpos_slot < real_grid.shape[1]))
+                if self.k > 1:
+                    in_grid = in_grid & (raw_slot_p >= 0) & (raw_slot_p + self.k <= T_doc)
+                doc_sc = doc_slot.clamp(0, max(real_grid.shape[0] - 1, 0))
+                cpos_sc = cpos_slot.clamp(0, max(real_grid.shape[1] - 1, 0))
+                target_bank_row = torch.where(in_grid, bank_row_grid[doc_sc, cpos_sc], torch.full_like(doc_slot, -1))
+                bank = {"codes": bank_codes, "ids": bank_ids, "target_ids": target_ids}
+                ps = getattr(lower, "_last_packed_share", None)
+                po = getattr(lower, "_last_packed_owned_len", None)
+                if ps is not None and po is not None and ps.shape[:2] == real_grid.shape:
+                    in_ps = in_grid & (target_bank_row >= 0)
+                    bank["target_bank_row"] = target_bank_row
+                    bank["lower_share"] = ps[doc_sc, cpos_sc] * in_ps.unsqueeze(-1).to(ps.dtype)
+                    bank["lower_owned_len"] = torch.where(in_ps, po[doc_sc, cpos_sc], torch.zeros_like(doc_slot))
+            edit_codes, edit_valid = self._gather_edit_bank(original_position, child_ids, target_ids)
             # Context guesses (C5a): computed outside the checkpointed pass, from the
             # splitter-derived existence, never fed to the identifiability gate. At k > 1 the
             # guesses, the bank and the target ids are whole children, like the loss they join.
@@ -2619,6 +2841,12 @@ class ZonkeyLayer(nn.Module):
         t_aug = self._sample_clean_noise_t(batch, clean_compressed.device, clean_compressed.dtype)
         clean_input = self.add_noise(clean_compressed, t_aug)
         clean_input, margin_moved = self._neighbor_margin(clean_compressed, clean_input, t_aug, window_ids)
+        clean_edit_on = bool(getattr(Config, "CLEAN_EDIT_NEGATIVES", False))
+        clean_extras = extra_negatives
+        if clean_edit_on and edit_codes is not None and edit_valid is not None:
+            clean_extras = dict(extra_negatives) if extra_negatives is not None else {}
+            clean_extras["edit_codes"] = edit_codes
+            clean_extras["edit_valid"] = edit_valid
         denoised_clean, clean_losses, is_real_inferred = self.denoise_and_reconstruct(
             clean_input, input_sequence, all_sentence_bos_probs, t_clean, splitter_existence_share,
             token_ids=token_ids,
@@ -2627,7 +2855,7 @@ class ZonkeyLayer(nn.Module):
             clean=True,
             fake_negatives=fake_negatives,
             skip_add_noise=True,
-            extra_negatives=extra_negatives,
+            extra_negatives=clean_extras,
         )
 
         # Generative passes (FM, dirty) treat codes as data (Config.DETACH_GENERATIVE_TARGETS):
@@ -2737,7 +2965,15 @@ class ZonkeyLayer(nn.Module):
         dirty_share = splitter_existence_share * mid_weight.unsqueeze(1)
         dirty_flow = bool(getattr(Config, "DIRTY_FLOW_LOSS", False))
         dirty_flow_gate = dirty_flow and bool(getattr(Config, "DIRTY_FLOW_GATE", False))
-        dirty_extras = extra_negatives if bool(getattr(Config, "DIRTY_EXTRA_NEGATIVES", False)) else None
+        dirty_edit_on = bool(getattr(Config, "DIRTY_EDIT_NEGATIVES", False))
+        dirty_extras = (dict(extra_negatives)
+                        if (extra_negatives is not None and bool(getattr(Config, "DIRTY_EXTRA_NEGATIVES", False)))
+                        else None)
+        if dirty_edit_on and edit_codes is not None and edit_valid is not None:
+            if dirty_extras is None:
+                dirty_extras = {}
+            dirty_extras["edit_codes"] = edit_codes
+            dirty_extras["edit_valid"] = edit_valid
         dirty_if_w = float(self._level_setting("DIRTY_INTERFACE_WEIGHT", 0.0) or 0.0)
         # DDMM_PATH_WEIGHT: this share of the DDMM pass's reconstruction loss scores the answer
         # against the path from the estimate the state was built from (denoised_mid) to the truth,
@@ -2768,6 +3004,64 @@ class ZonkeyLayer(nn.Module):
             return_identifiable=(self.level > 0 and dirty_if_w > 0),
         )
         dirty_ident = dirty_losses.pop("_identifiable", None)
+        dirty_edit_metrics = {}
+        if edit_codes is not None and edit_valid is not None and (dirty_edit_on or clean_edit_on):
+            with torch.no_grad():
+                true_dirty_c = self.as_children(input_sequence.detach())
+                share_u = splitter_existence_share[:, ::self.k].detach()
+                real_slot = share_u > 0
+                if target_ids is not None:
+                    real_slot = real_slot & (target_ids >= 0)
+                admitted_k = edit_valid & real_slot.unsqueeze(-1)
+                covered_slot = admitted_k.any(dim=-1)
+                true_n = F.normalize(true_dirty_c.float(), p=2, dim=-1)
+                te_cos = (true_n.unsqueeze(2) * edit_codes.float()).sum(-1).clamp(-1.0, 1.0)
+                te_deg = torch.rad2deg(torch.acos(te_cos))
+                if dirty_edit_on:
+                    den_dirty_c = self.as_children(denoised_dirty.detach())
+                    pred_n = F.normalize(den_dirty_c.float(), p=2, dim=-1)
+                    dirty_edit_metrics["metric_dirty_edit_admitted"] = admitted_k.float().sum().detach()
+                    dirty_edit_metrics["metric_dirty_edit_slot_share"] = (
+                        covered_slot.float().sum() / real_slot.float().sum().clamp_min(1.0)
+                    ).detach()
+                    if bool(admitted_k.any()):
+                        dirty_edit_metrics["metric_dirty_edit_angle_deg"] = (
+                            (te_deg * admitted_k.float()).sum() / admitted_k.float().sum().clamp_min(1.0)
+                        ).detach()
+                    if bool(admitted_k[..., 0].any()):
+                        dirty_edit_metrics["metric_dirty_edit_angle_fine_deg"] = (
+                            (te_deg[..., 0] * admitted_k[..., 0].float()).sum()
+                            / admitted_k[..., 0].float().sum().clamp_min(1.0)
+                        ).detach()
+                    if edit_codes.shape[2] > 1 and bool(admitted_k[..., 1].any()):
+                        dirty_edit_metrics["metric_dirty_edit_angle_alt_deg"] = (
+                            (te_deg[..., 1] * admitted_k[..., 1].float()).sum()
+                            / admitted_k[..., 1].float().sum().clamp_min(1.0)
+                        ).detach()
+                    if bool(covered_slot.any()):
+                        pt_cos = (pred_n * true_n).sum(-1)
+                        pe_cos = (pred_n.unsqueeze(2) * edit_codes.float()).sum(-1).masked_fill(~admitted_k, -2.0)
+                        edit_wins = (pe_cos.amax(dim=-1) > pt_cos) & covered_slot
+                        dirty_edit_metrics["metric_dirty_edit_nearer_than_true"] = (
+                            edit_wins.float().sum() / covered_slot.float().sum().clamp_min(1.0)
+                        ).detach()
+                        max_t_ed = float(self._level_setting("TERMINAL_INTERFACE_MAX_T", 0.20) or 0.20)
+                        cov_low = covered_slot & (t_dirty.detach() <= max_t_ed).unsqueeze(1)
+                        if bool(cov_low.any()):
+                            dirty_edit_metrics["metric_dirty_edit_nearer_low_t"] = (
+                                (edit_wins & cov_low).float().sum() / cov_low.float().sum().clamp_min(1.0)
+                            ).detach()
+                if clean_edit_on:
+                    den_clean_c = self.as_children(denoised_clean[:input_sequence.shape[0]].detach())
+                    cpred_n = F.normalize(den_clean_c.float(), p=2, dim=-1)
+                    dirty_edit_metrics["metric_clean_edit_admitted"] = admitted_k.float().sum().detach()
+                    if bool(covered_slot.any()):
+                        cpt_cos = (cpred_n * true_n).sum(-1)
+                        cpe_cos = (cpred_n.unsqueeze(2) * edit_codes.float()).sum(-1).masked_fill(~admitted_k, -2.0)
+                        cedit_wins = (cpe_cos.amax(dim=-1) > cpt_cos) & covered_slot
+                        dirty_edit_metrics["metric_clean_edit_nearer_than_true"] = (
+                            cedit_wins.float().sum() / covered_slot.float().sum().clamp_min(1.0)
+                        ).detach()
 
         interface_sequence_loss = clean_compressed.new_zeros(())
         interface_existence_loss = clean_compressed.new_zeros(())
@@ -2996,6 +3290,7 @@ class ZonkeyLayer(nn.Module):
         if "metric_path_ce" in dirty_losses:
             losses["metric_dirty_path_ce"] = dirty_losses["metric_path_ce"]
             losses["metric_dirty_path_t"] = dirty_losses["metric_path_t"]
+        losses.update(dirty_edit_metrics)
         losses.update(interface_metrics)
         if self.diagnostics_this_step:
             with torch.no_grad():
@@ -3093,6 +3388,19 @@ class ZonkeyLayer(nn.Module):
         else:
             self._last_doc_codes, self._last_doc_ids = None, None
 
+        self._build_edit_bank(
+            all_sentence_vectors,
+            is_real_inferred,
+            all_p_exist_share,
+            all_bos_starts,
+            all_owned_end,
+            all_tokens,
+            child_ids,
+            original_position,
+            num_sentences_per_doc,
+            bool(mlm_only),
+        )
+
         if self.frozen:
             # Frozen level (trained before, e.g. under a new top level): only its codes are needed.
             with torch.no_grad():
@@ -3100,7 +3408,8 @@ class ZonkeyLayer(nn.Module):
             self._pending_clean_for_queue = compressed.detach()
             self._pending_ids_for_queue = window_ids.detach()
             packed, is_real, span_out, id_out = self._pack_for_next_level(
-                compressed, num_sentences_per_doc, span_a, span_b, window_ids)
+                compressed, num_sentences_per_doc, span_a, span_b, window_ids,
+                window_share=all_p_exist_share, owned_tokens=(all_owned_end - all_bos_starts))
             return None, is_real_inferred, packed, {}, None, is_real, None, span_out, id_out
         # Config.ONE_LEVEL_GRADIENTS: the existence of the codes passed up, from the BOS classifier
         # run again on a detached copy of the input (training_forward compresses with it), so the
@@ -3227,11 +3536,13 @@ class ZonkeyLayer(nn.Module):
             losses["null_sequence_loss"] = total_sequence_loss
 
         compressed, is_real, span_out, id_out = self._pack_for_next_level(
-            compressed, num_sentences_per_doc, span_a, span_b, window_ids)
+            compressed, num_sentences_per_doc, span_a, span_b, window_ids,
+            window_share=all_p_exist_share, owned_tokens=(all_owned_end - all_bos_starts))
         # span_out / id_out are the next level's child_spans / child_ids.
         return denoised, is_real_inferred, compressed, losses, stitched_docs, is_real, fake_negatives_for_upper, span_out, id_out
 
-    def _pack_for_next_level(self, compressed, num_sentences_per_doc, span_a, span_b, window_ids):
+    def _pack_for_next_level(self, compressed, num_sentences_per_doc, span_a, span_b, window_ids,
+                             window_share=None, owned_tokens=None):
         """Windows' codes [windows, CV, d] -> per document [docs, MAX_DOC_LENGTHS[level+1], CV*d]
         with their existence, character spans and content ids (the next level's input)."""
         num_actual_docs = torch.count_nonzero(num_sentences_per_doc)
@@ -3245,6 +3556,13 @@ class ZonkeyLayer(nn.Module):
         is_real_out = compressed.new_zeros(num_docs, max_sentences)
         span_out = torch.zeros(num_docs, max_sentences, 2, dtype=torch.long, device=compressed.device)
         id_out = torch.full((num_docs, max_sentences), -1, dtype=torch.long, device=compressed.device)
+        share_out = None
+        owned_out = None
+        if window_share is not None and owned_tokens is not None:
+            ws_det = window_share.detach()
+            ot_det = owned_tokens.detach().long()
+            share_out = ws_det.new_zeros(num_docs, max_sentences, ws_det.shape[1])
+            owned_out = torch.zeros(num_docs, max_sentences, dtype=torch.long, device=compressed.device)
 
         i = 0
         for doc_idx, s in enumerate(num_sentences_per_doc):
@@ -3258,9 +3576,14 @@ class ZonkeyLayer(nn.Module):
                 span_out[doc_idx, :s_int, 0] = span_a[i:end]
                 span_out[doc_idx, :s_int, 1] = span_b[i:end]
                 id_out[doc_idx, :s_int] = window_ids[i:end]
+                if share_out is not None:
+                    share_out[doc_idx, :s_int] = ws_det[i:end]
+                    owned_out[doc_idx, :s_int] = ot_det[i:end]
 
             i += s_original
         self._last_packed_spans = span_out.detach()
+        self._last_packed_share = share_out
+        self._last_packed_owned_len = owned_out
         return compressed_out, is_real_out, span_out, id_out
 
     def _level_setting(self, name: str, default):

@@ -21,6 +21,7 @@ import json
 import os
 import random
 import sys
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -369,7 +370,7 @@ def test_the_sample_print_logs_both_measurements():
     import utils.evaluation as ev
     from models.zonkey import PlZonkey
     keep = _keep()
-    real_vocab, real_samples = ev.load_vocab, ev.sample_ids
+    real_vocab = ev.load_vocab
     try:
         _config()
         Config.USE_MUON = True
@@ -398,23 +399,30 @@ def test_the_sample_print_logs_both_measurements():
         assert not scalars and "rebuilt from their level" not in text and "samples of level" not in text
         assert all(f"random seq from level {l}: " in text for l in range(3))
 
-        # on: one number per level for the rebuilt documents, the samples' length and word rates
-        ev.sample_ids = lambda model, level, n: [torch.tensor([ord(c) for c in t])
-                                                 for t in (["the cat zzzz", "of qq"] + ["of"] * (n - 2))]
-        scalars, text = printed(3, 4)
+        # The paired assembly scorer generates codes once, then decodes each
+        # assembly. Supply fixed text only inside that scorer, leaving the
+        # actual generation, reconstruction and metric calculations in place.
+        generation_metrics = PlZonkey._generation_metrics
+
+        def fixed_text(pl, level, n, out):
+            samples = ["the cat zzzz", "of qq"] + ["of"] * (n - 2)
+            with patch.object(pl.model, "token_ids_to_text", side_effect=samples):
+                generation_metrics(pl, level, n, out)
+
+        with patch.object(PlZonkey, "_generation_metrics", fixed_text):
+            scalars, text = printed(3, 4)
         for l in range(3):
             assert 0.0 <= scalars[f"samples/recon_L{l}_char_acc"] <= 1.0
             assert f"3 documents rebuilt from their level {l} codes" in text
             # words of 2 letters or more: the cat zzzz of qq of of -> 5 of 7 real; of 4 or more: zzzz -> 0 of 1
             assert abs(scalars[f"samples/gen_L{l}_word_rate"] - 5 / 7) < 1e-6
             assert scalars[f"samples/gen_L{l}_word_rate_long"] == 0.0
+            assert scalars[f"samples/gen_L{l}_words_per_draw"] == 7 / 4
             assert abs(scalars[f"samples/gen_L{l}_chars"] - (12 + 5 + 2 + 2) / 4) < 1e-6
             assert f"random seq from level {l}: \nthe cat zzzz\n  4 samples of level {l}" in text
-        assert len(scalars) == 12, sorted(scalars)
+        assert len(scalars) == 15, sorted(scalars)
 
         # the real sampler, and no word list (it cannot be built): the lengths are logged, the rates left out
-        ev.sample_ids = real_samples
-
         def no_vocab(*a, **k):
             raise RuntimeError("no dataset here")
         ev.load_vocab = no_vocab
@@ -423,7 +431,7 @@ def test_the_sample_print_logs_both_measurements():
         assert "no word list for the word rates" in text
         return scalars
     finally:
-        ev.load_vocab, ev.sample_ids = real_vocab, real_samples
+        ev.load_vocab = real_vocab
         _restore(keep)
 
 

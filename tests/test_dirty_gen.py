@@ -104,10 +104,15 @@ def test_fork_config_changes_only_intended_keys():
         "FLOW_FREEZE_COMPRESSOR": True,
         "DIRTY_EXTRA_NEGATIVES": True,
         "DIRTY_INTERFACE_WEIGHT": [0.0, 1.0, 1.0],
-        "PARENT_TIME_TOKEN": True,
+        "PARENT_TIME_TOKEN": False,
         "TERMINAL_INTERFACE_WEIGHT": [0.0, 1.0, 1.0],
         "TERMINAL_INTERFACE_WINDOWS": 32,
         "TERMINAL_INTERFACE_MAX_T": 0.2,
+        "TERMINAL_LOWER_SHARE_WEIGHT": True,
+        "DIRTY_EDIT_NEGATIVES": True,
+        "CLEAN_EDIT_NEGATIVES": True,
+        "EDIT_NEGATIVES_K": 2,
+        "EDIT_NEGATIVES_LIMIT": 256,
         "GEN_ASSEMBLY": "align",
         "SAMPLE_ODE_BELOW_T": [0.0, 0.15, 0.15],
     }, added
@@ -129,6 +134,11 @@ def test_l2_2gpu_baseline_config_matches_l3_slice():
         "TERMINAL_INTERFACE_WEIGHT",
         "TERMINAL_INTERFACE_WINDOWS",
         "TERMINAL_INTERFACE_MAX_T",
+        "TERMINAL_LOWER_SHARE_WEIGHT",
+        "DIRTY_EDIT_NEGATIVES",
+        "CLEAN_EDIT_NEGATIVES",
+        "EDIT_NEGATIVES_K",
+        "EDIT_NEGATIVES_LIMIT",
         "GEN_ASSEMBLY",
     }
     assert set(l3.keys()) - set(l2.keys()) <= l3_only_keys, f"Unexpected L3-only keys: {set(l3) - set(l2)}"
@@ -473,6 +483,117 @@ def test_hybrid_sample_ode_below_t():
         _restore(keep)
 
 
+def test_dirty_edit_negatives_wiring_and_isolation():
+    from models.zonkey import Zonkey, aggregate_leveled_losses, aggregate_progress
+    keep = _keep()
+    try:
+        _small_l3_config()
+        Config.DIRTY_FLOW_GATE = True
+        Config.FLOW_FREEZE_COMPRESSOR = True
+        Config.DIRTY_EXTRA_NEGATIVES = True
+        Config.DIRTY_EDIT_NEGATIVES = True
+        Config.EDIT_NEGATIVES_K = 2
+        Config.EDIT_NEGATIVES_LIMIT = 64
+        batch = _batch(3)
+
+        torch.manual_seed(61)
+        m = Zonkey()
+
+        # 1. Eval mode must NOT build edit banks
+        m.eval()
+        with torch.no_grad():
+            m.forward(batch)
+        assert all(getattr(layer, "_edit_bank", None) is None for layer in m.layers)
+
+        # 2. Train mode builds edit banks on levels 0 and 1, leaves top level 2 as None,
+        #    and logs metric_dirty_edit_* on levels 1 and 2 without polluting level 0 or loss/progress
+        m.train()
+        for scope in ("stack_layers", "levels"):
+            Config.USE_GRADIENT_CHECKPOINTING = True
+            Config.GRADIENT_CHECKPOINT_SCOPE = scope
+            torch.manual_seed(62)
+            _, losses = m.forward(batch)
+            assert m.layers[0]._edit_bank is not None
+            assert m.layers[1]._edit_bank is not None
+            assert m.layers[2]._edit_bank is None
+            assert "metric_dirty_edit_admitted" not in losses[0]
+            for lv in (1, 2):
+                assert "metric_dirty_edit_admitted" in losses[lv]
+                assert "metric_dirty_edit_slot_share" in losses[lv]
+                assert float(losses[lv]["metric_dirty_edit_admitted"]) > 0.0
+                assert "metric_dirty_edit_angle_deg" in losses[lv]
+                assert "metric_dirty_edit_angle_fine_deg" in losses[lv]
+                assert "metric_dirty_edit_angle_alt_deg" in losses[lv]
+                assert "metric_dirty_edit_nearer_than_true" in losses[lv]
+            tot, _ = aggregate_leveled_losses(losses)
+            m.zero_grad(set_to_none=True)
+            tot.backward()
+
+        # 3. Direct isolation check on L1 denoise_and_reconstruct (dirty vs clean + progress invariance):
+        #    injecting edit_codes into dirty_extras changes dirty_reconstruction_loss and denoiser grads,
+        #    leaves progress_reconstruction_loss identical, and sends ZERO gradient to L0 compressor!
+        Config.USE_GRADIENT_CHECKPOINTING = False
+        layer1 = m.layers[1]
+        W, L, D = 4, Config.MAX_SEQ_LENGTHS[1], Config.D_MODEL[1]
+        k = layer1.k
+        n_u = L // k
+        child_dim = k * D
+        cv = Config.COMPRESSION_VECTORS[1]
+        seq = F.normalize(torch.randn(W, L, D), dim=-1) * layer1.dim_norm
+        bos = torch.full((W, L), 0.2)
+        bos[:, 0] = 0.99
+        share = torch.ones(W, L)
+        codes = (F.normalize(torch.randn(W, cv * D), dim=-1) * layer1.upwards_norm).view(W, cv, D)
+        t_d = torch.full((W,), 0.15)
+        pos = torch.stack([torch.zeros(W, L, dtype=torch.long),
+                           torch.arange(L).unsqueeze(0).expand(W, L)], dim=-1)
+
+        torch.manual_seed(88)
+        _, dl_base, _ = layer1._denoise_and_reconstruct(
+            codes, seq, bos, t_d, share, original_position=pos, clean=False,
+            detach_targets=True, extra_negatives=None,
+        )
+        # Build near-miss edit candidates close to target children so they take real softmax mass
+        tgt_c = F.normalize(layer1.as_children(seq), dim=-1)
+        ed_c = F.normalize(tgt_c.unsqueeze(2) + 0.15 * torch.randn(W, n_u, 2, child_dim), dim=-1)
+        ed_v = torch.ones(W, n_u, 2, dtype=torch.bool)
+        torch.manual_seed(88)
+        _, dl_ed, _ = layer1._denoise_and_reconstruct(
+            codes, seq, bos, t_d, share, original_position=pos, clean=False,
+            detach_targets=True, extra_negatives={"edit_codes": ed_c, "edit_valid": ed_v},
+        )
+        assert float(dl_ed["reconstruction_loss"]) > float(dl_base["reconstruction_loss"]), (
+            "edit negatives must raise dirty reconstruction CE"
+        )
+        assert torch.allclose(
+            dl_ed["progress_reconstruction_loss"], dl_base["progress_reconstruction_loss"], atol=1e-6
+        ), "edit negatives must NOT shift metric_progress_dirty_reconstruction_loss"
+        m.zero_grad(set_to_none=True)
+        dl_ed["reconstruction_loss"].backward()
+        l1_den_g = sum(p.grad.abs().sum().item() for p in layer1.denoiser.parameters() if p.grad is not None)
+        l0_comp_g = sum(p.grad.abs().sum().item() for p in m.layers[0].compressor.parameters() if p.grad is not None)
+        assert l1_den_g > 0.0 and l0_comp_g == 0.0
+
+        # 4. CLEAN_EDIT_NEGATIVES switch (default False): when enabled independently, attaches edit_codes
+        #    to Pass 1 (clean) without touching dirty_reconstruction_loss or loss/progress, and propagates
+        #    gradient through clean_compressed into the lower Compressor (while keeping share & target isolated).
+        Config.DIRTY_EDIT_NEGATIVES = False
+        Config.CLEAN_EDIT_NEGATIVES = True
+        torch.manual_seed(95)
+        _, losses_clean_ed = m.forward(batch)
+        assert "metric_clean_edit_admitted" in losses_clean_ed[1]
+        assert "metric_dirty_edit_admitted" not in losses_clean_ed[1]
+        prog_ce, _ = aggregate_progress(losses_clean_ed)
+        assert torch.isfinite(prog_ce)
+        m.zero_grad(set_to_none=True)
+        losses_clean_ed[1]["clean_reconstruction_loss"].backward()
+        l0_comp_clean_g = sum(p.grad.abs().sum().item() for p in m.layers[0].compressor.parameters() if p.grad is not None)
+        assert l0_comp_clean_g > 0.0
+        print("dirty & clean edit negatives (N1): active in train, 0 lower-comp grad on dirty, clean switch verified")
+    finally:
+        _restore(keep)
+
+
 if __name__ == "__main__":
     test_fork_config_changes_only_intended_keys()
     test_l2_2gpu_baseline_config_matches_l3_slice()
@@ -481,4 +602,5 @@ if __name__ == "__main__":
     test_dirty_interface_loss_and_extra_prefix_routing()
     test_encode_lr_scale_and_2group_checkpoint_remap()
     test_hybrid_sample_ode_below_t()
+    test_dirty_edit_negatives_wiring_and_isolation()
     print("ALL DIRTY-GEN TESTS PASSED")

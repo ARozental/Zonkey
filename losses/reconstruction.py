@@ -262,11 +262,15 @@ def calculate_reconstruction_loss(
     metric_sample_weight=None,
     source_ids=None,
     path_weight=None,
+    num_edit_negatives=0,
 ):
     # path_weight: as in calculate_token_loss; the path term is _child_path_ce and shares the
     # direct term's sampled negatives (combined with extra_neg_sim when DIRTY_EXTRA_NEGATIVES is on).
     # extra_neg_sim: optional [batch, seq_len, K] cosines of the prediction to extra negatives
     # (context guesses, mined neighbours), -1 where unavailable; appended after the fakes.
+    # num_edit_negatives: trailing columns of extra_neg_sim for source-specific edits.
+    # These train the prediction only. The learned ownership weights still see the
+    # original CE, including any mined neighbours and guesses.
     # metric_out: optional dict; receives "value", the loss (no grad) without the extra
     # negatives and with metric_sample_weight in place of sample_weight (loss/progress).
     # source_ids: optional [batch, seq_len] id of the document position each target slot holds.
@@ -412,7 +416,8 @@ def calculate_reconstruction_loss(
         if fake_negatives is not None and fake_negatives.shape[0] > 0:
             fake_neg_norm = F.normalize(fake_negatives, p=2, dim=-1)
 
-        def contrastive_ce(d_n, t_n, extra):
+        labels = torch.zeros(N, dtype=torch.long, device=device)
+        def contrastive_logits(d_n, t_n, extra):
             # Similarities at the sampled negatives only, never the N x N matrix (O(batch^2):
             # 1.4 GB at level 1 with batch 36, kept until backward by torch.gather).
             neg = gathered_dot(d_n, t_n, sampled_indices)
@@ -422,9 +427,9 @@ def calculate_reconstruction_loss(
                 neg = torch.cat([neg, extra.reshape(N, -1).to(neg.dtype)], dim=1)
             pos = torch.sum(d_n * t_n, dim=-1)
             all_sim = torch.cat([pos.unsqueeze(1), neg], dim=1)
-            logits = 2 * torch.atanh(torch.clamp(all_sim, min=Config.EPS-1, max=1-Config.EPS))
-            return F.cross_entropy(logits, torch.zeros(N, dtype=torch.long, device=device), reduction='none')
+            return 2 * torch.atanh(torch.clamp(all_sim, min=Config.EPS-1, max=1-Config.EPS))
 
+        share_ce = None
         if extra_neg_sim is not None and extra_neg_sim.shape[-1] > 0:
             # The extra negatives (context guesses, mined neighbours) are detached and take
             # most of the softmax mass. In one CE with the targets they would keep the pull of
@@ -434,17 +439,30 @@ def calculate_reconstruction_loss(
             # detached in that CE), and the child codes get the gradient of the in-batch CE
             # without them (prediction detached), exactly as before the extras existed. The
             # value is that of the CE with the extras.
-            ce_direct = contrastive_ce(denoised_norm, target_norm.detach(), extra_neg_sim)
-            ce_child = contrastive_ce(denoised_norm.detach(), target_norm, None)
+            logits = contrastive_logits(denoised_norm, target_norm.detach(), extra_neg_sim)
+            if num_edit_negatives:
+                # Reuse the exact same draw for the original loss. An invalid
+                # edit must have zero probability, even after the atanh clamp.
+                base, edits = logits[:, :-num_edit_negatives], logits[:, -num_edit_negatives:]
+                invalid = extra_neg_sim.reshape(N, -1)[:, -num_edit_negatives:] <= -1
+                logits = torch.cat((base, edits.masked_fill(invalid, float("-inf"))), dim=-1)
+                if splitter_existence_share.requires_grad:
+                    share_ce = F.cross_entropy(base.detach(), labels, reduction="none")
+            ce_direct = F.cross_entropy(logits, labels, reduction="none")
+            child_logits = contrastive_logits(denoised_norm.detach(), target_norm, None)
+            ce_child = F.cross_entropy(child_logits, labels, reduction="none")
             ce_plain = ce_child.detach()
             ce_loss = ce_direct + (ce_child - ce_plain)
         else:
-            ce_loss = contrastive_ce(denoised_norm, target_norm, None)
+            logits = contrastive_logits(denoised_norm, target_norm, None)
+            ce_loss = F.cross_entropy(logits, labels, reduction="none")
             ce_plain = ce_loss.detach()
         if previous_denoised is not None and path_weight:
             path_ce, path_t = _child_path_ce(denoised, previous_denoised, target_sequences, splitter_existence_share,
                                              sampled_indices, fake_neg_norm)
             ce_loss = (1.0 - path_weight) * ce_loss + path_weight * path_ce
+            if share_ce is not None:
+                share_ce = (1.0 - path_weight) * share_ce + path_weight * path_ce.detach()
             _path_metrics(metric_out, path_ce, path_t, splitter_existence_share)
 
         pos_cos = pos_sim.reshape(batch, seq_len)
@@ -463,7 +481,18 @@ def calculate_reconstruction_loss(
         w = splitter_existence_share * sequence_weight
         if sample_weight is not None:
             w = w * sample_weight.reshape(-1, 1).to(dtype=w.dtype)
-        total_loss = (ce_loss * w).sum() / (splitter_existence_share.sum() + Config.EPS)
+        denom = splitter_existence_share.sum() + Config.EPS
+        if share_ce is None:
+            total_loss = (ce_loss * w).sum() / denom
+        else:
+            # Detaching edited codes alone still lets a hard edit train the
+            # Splitter (and its input compressor) to reduce that slot's weight.
+            # Route the old gradient through BOTH numerator and denominator.
+            with torch.no_grad():
+                share_ce = finish(share_ce, pos_cos)
+            share_loss = (share_ce * w).sum() / denom
+            total_loss = (ce_loss * w.detach()).sum() / denom.detach()
+            total_loss = total_loss + (share_loss - share_loss.detach())
 
         if metric_out is not None:
             with torch.no_grad():

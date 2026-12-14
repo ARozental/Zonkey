@@ -577,6 +577,22 @@ class Config:
     TERMINAL_INTERFACE_WEIGHT = None
     TERMINAL_INTERFACE_WINDOWS = 32
     TERMINAL_INTERFACE_MAX_T = 0.20
+    # True: on calculate_terminal_interface_loss only, weight the child reader's sequence CE inside
+    # each source child's owned span by the lower Splitter's detached all_p_exist_share (on all
+    # right_pick == 1 slots), and beyond the owned span (~1% continuation tail) by that lower share
+    # strictly when the nearest bank row to the emitted code is that exact source occurrence
+    # (exact_occ == 1; 0 otherwise). Clean/dirty parent terms and loss/progress stay unchanged.
+    TERMINAL_LOWER_SHARE_WEIGHT = False
+    # Build one detached set of edits per source level below the top. Draw up to
+    # EDIT_NEGATIVES_LIMIT windows by eligible item count, then choose uniformly
+    # among eligible owned positions (share > 0.5). K=2 edits two distinct byte
+    # positions at L0. Higher levels change one byte recursively or swap a whole child.
+    # Both reconstruction passes can reuse these columns. They stay out of
+    # the real-code bank, the queue and loss/progress.
+    DIRTY_EDIT_NEGATIVES = False
+    CLEAN_EDIT_NEGATIVES = False
+    EDIT_NEGATIVES_K = 2
+    EDIT_NEGATIVES_LIMIT = 256
     # Generation-only assembly override (None = use Config.STITCHER / Config.ASSEMBLY as rebuild does;
     # "align" = use existence-weighted 1..L overlap alignment during generation while keeping rebuild
     # on its configured assembly).

@@ -156,7 +156,7 @@
         1.0,
         1.0
     ],
-    "PARENT_TIME_TOKEN": true,
+    "PARENT_TIME_TOKEN": false,
     "TERMINAL_INTERFACE_WEIGHT": [
         0.0,
         1.0,
@@ -164,6 +164,11 @@
     ],
     "TERMINAL_INTERFACE_WINDOWS": 32,
     "TERMINAL_INTERFACE_MAX_T": 0.2,
+    "TERMINAL_LOWER_SHARE_WEIGHT": true,
+    "DIRTY_EDIT_NEGATIVES": true,
+    "CLEAN_EDIT_NEGATIVES": true,
+    "EDIT_NEGATIVES_K": 2,
+    "EDIT_NEGATIVES_LIMIT": 256,
     "GEN_ASSEMBLY": "align",
     "INTERFACE_CONSISTENCY_SAMPLES": 128,
     "EXISTS_WEIGHT": [

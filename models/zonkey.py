@@ -1355,7 +1355,7 @@ class Zonkey(nn.Module):
                     wj = w_b[:, j:j + 1]
                     num_sum[:, :L - 1 - j] += wj * sim
                     den_sum[:, :L - 1 - j] += wj
-            overlap_mean = torch.where(den_sum > 1e-6, num_sum / den_sum.clamp_min(1e-6), torch.zeros_like(num_sum))
+            overlap_mean = torch.where(den_sum > 1e-6, num_sum / den_sum.clamp_min(2.0), torch.zeros_like(num_sum))
             beta_eff = float(getattr(Config, "ASSEMBLY_MATCH_WEIGHT", 2.0)) * m
             cut = (log_end + beta_eff * overlap_mean).argmax(-1) + 1                        # [n-1] in 1..L
             lengths = torch.cat([cut, last_len])
@@ -1515,6 +1515,7 @@ class Zonkey(nn.Module):
         for layer in self.layers:
             layer._batch_prefix_hash = prefix_hash_b
             layer._pow_table = pow_tab
+            layer._edit_bank = None
 
         fake_negatives = None
         child_spans, child_ids = None, None
