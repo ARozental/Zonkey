@@ -239,6 +239,25 @@ def documents_fingerprint(ids) -> str:
     return hashlib.sha256(np.asarray(ids, dtype="<i8").tobytes()).hexdigest()[:16]
 
 
+def check_expected_first_batch(first: str, restored_step: int, where: str = "", expected: str | None = None):
+    """ZONKEY_EXPECT_FIRST_BATCH: refuse a start whose first step would read other documents than
+    the handoff names. "<fingerprint>" is compared at every start. "<step>:<fingerprint>" is
+    compared only by a start that restores the checkpoint of that step (0 = a new run), so a
+    launcher that restarts on its own from a later checkpoint is not refused by the value of
+    the first launch. Returns a note when the value is for another step, else None."""
+    expected = os.environ.get("ZONKEY_EXPECT_FIRST_BATCH") if expected is None else expected
+    if not expected or not expected.strip():
+        return None
+    step, _, fingerprint = expected.strip().lower().rpartition(":")
+    if step and int(step) != int(restored_step):
+        return (f"ZONKEY_EXPECT_FIRST_BATCH is for a start from step {int(step)}; this start restores step "
+                f"{int(restored_step)}: not compared")
+    if fingerprint != first:
+        raise RuntimeError(f"The first step would read documents {first}, ZONKEY_EXPECT_FIRST_BATCH is {expected}"
+                           + (f": {where}." if where else "."))
+    return None
+
+
 class ShardedShuffleSampler(torch.utils.data.Sampler):
     """Several GPUs (Config.NUM_GPUS): every rank builds the SAME shuffled order of all documents
     (from the seed and the epoch) and takes every world_size-th one, so the documents of a step
@@ -409,16 +428,17 @@ def create_dataloader(
         sampler = ShardedShuffleSampler(len(dataset), world_size, rank, batch_size, seed,
                                         start_epoch=start_epoch, start_batch=start_batch, identity=identity)
         # The launch check: the documents of the first step, as one value. ZONKEY_EXPECT_FIRST_BATCH
-        # refuses a start that would read other documents than the handoff names.
+        # refuses a start that would read other documents than the handoff names
+        # (check_expected_first_batch).
         first = sampler.first_step_fingerprint()
         if rank == 0:
             print(f"Data order: seed {seed} ({note or 'new run'}), epoch {start_epoch}, global batch {start_batch} of "
                   f"{sampler.batches_per_epoch} ({sampler.batches_per_epoch - start_batch} remain in this epoch); "
                   f"the first step reads documents {first}")
-        expected = os.environ.get("ZONKEY_EXPECT_FIRST_BATCH")
-        if expected and expected.strip().lower() != first:
-            raise RuntimeError(f"The first step would read documents {first}, ZONKEY_EXPECT_FIRST_BATCH is {expected}: "
-                               f"seed {seed}, epoch {start_epoch}, global batch {start_batch}.")
+        other_step = check_expected_first_batch(first, int((resume or {}).get("global_step") or 0),
+                                                where=f"seed {seed}, epoch {start_epoch}, global batch {start_batch}")
+        if other_step and rank == 0:
+            print(other_step)
 
     return torch.utils.data.DataLoader(
         dataset,

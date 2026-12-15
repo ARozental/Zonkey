@@ -116,7 +116,7 @@ def test_fork_config_changes_only_intended_keys():
         "GEN_ASSEMBLY": "align",
         "SAMPLE_ODE_BELOW_T": [0.0, 0.15, 0.15],
         "AUX_DECODE_SHARE": [0.125, 0.125, 0.125],
-        "AUX_DECODE_INTERFACE": False,
+        "AUX_DECODE_INTERFACE": True,
     }, added
     assert changed == {
         "LR_DECAY_STEPS": (125000, 200000),

@@ -604,11 +604,12 @@ class Config:
     # draw of a run is the same with the rows on or off.
     AUX_DECODE_SHARE = None
     AUX_DECODE_SEED = 0
-    # Optional, off: above level 0 the rows also get the interface's parent term, what the level
+    # Off by default: above level 0 the rows also get the interface's parent term, what the level
     # below reads from the predicted children, the level below frozen (a predicted child can be
     # nearest its true code and still be read as other text: 99% against 87% at 205k). Every
-    # slot's loss is multiplied once by its weight (existence, the row's gate, p). Off, the rows
-    # have the reconstruction and the extent only.
+    # slot's loss is weighted once (existence, the row's gate, p), and the term is divided by the
+    # content of all the eligible children, whichever of them the slot budget draws
+    # (ZonkeyLayer._aux_interface_parent). Off, the rows have the reconstruction and the extent only.
     AUX_DECODE_INTERFACE = False
     # Generation-only assembly override (None = use Config.STITCHER / Config.ASSEMBLY as rebuild does;
     # "align" = use existence-weighted 1..L overlap alignment during generation while keeping rebuild

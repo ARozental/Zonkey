@@ -277,7 +277,8 @@ def test_interface_parent_term_weights_every_slot_once():
         target_ids = torch.zeros(2, 1, dtype=torch.long)
         weights = torch.tensor([[1.0], [0.01]])
         noisy = torch.tensor([False, True])
-        sequence, extent, slots, metrics = layer._aux_interface_parent(predicted, target, weights, bank, bank_ids, target_ids, noisy)
+        content = torch.ones(2, 1)
+        sequence, extent, slots, metrics = layer._aux_interface_parent(predicted, target, weights, content, bank, bank_ids, target_ids, noisy)
         assert float(slots) == 2.0
         for term in (sequence, extent):
             g, = torch.autograd.grad(term, predicted, retain_graph=True)
@@ -288,8 +289,11 @@ def test_interface_parent_term_weights_every_slot_once():
         assert all(g is None for g in torch.autograd.grad(sequence + extent, params, allow_unused=True))
         assert "metric_aux_zero_interface_p" in metrics and "metric_aux_noisy_interface_p" in metrics
         # a slot without weight is no candidate
-        _, _, slots0, _ = layer._aux_interface_parent(predicted, target, torch.tensor([[1.0], [0.0]]), bank, bank_ids, target_ids, noisy)
+        _, _, slots0, _ = layer._aux_interface_parent(predicted, target, torch.tensor([[1.0], [0.0]]), content, bank, bank_ids, target_ids, noisy)
         assert float(slots0) == 1.0
+        # nor is a slot without a window of the level below (no reference content)
+        _, _, slots1, _ = layer._aux_interface_parent(predicted, target, weights, torch.tensor([[1.0], [0.0]]), bank, bank_ids, target_ids, noisy)
+        assert float(slots1) == 1.0
     finally:
         _restore(saved)
     print("interface parent term: a slot gated at 0.01 weighs one hundredth, in the sequence and in the extent term")
@@ -317,12 +321,13 @@ def test_interface_parent_term_above_its_budget_and_its_readings():
         weights = torch.rand(count, 1) + 0.05
         noisy = torch.zeros(count, dtype=torch.bool)
         Config.INTERFACE_CONSISTENCY_SAMPLES = 64
-        exact = layer._aux_interface_parent(predicted, target, weights, bank, bank_ids, target_ids, noisy)
+        content = torch.ones(count, 1)
+        exact = layer._aux_interface_parent(predicted, target, weights, content, bank, bank_ids, target_ids, noisy)
         assert float(exact[0]) > 0 and float(exact[2]) == count
         Config.INTERFACE_CONSISTENCY_SAMPLES = 4
         for seed in (0, 1, 2):
             torch.manual_seed(seed)
-            drawn = layer._aux_interface_parent(predicted, target, weights, bank, bank_ids, target_ids, noisy)
+            drawn = layer._aux_interface_parent(predicted, target, weights, content, bank, bank_ids, target_ids, noisy)
             assert float(drawn[2]) == count
             for a, b in zip(drawn[:2], exact[:2]):
                 assert torch.allclose(a, b, rtol=1e-4, atol=1e-10), (float(a), float(b))
@@ -330,7 +335,7 @@ def test_interface_parent_term_above_its_budget_and_its_readings():
         heavy = torch.full((count, 1), 1e-6)
         heavy[3] = 1.0
         torch.manual_seed(0)
-        sequence = layer._aux_interface_parent(predicted, target, heavy, bank, bank_ids, target_ids, noisy)[0]
+        sequence = layer._aux_interface_parent(predicted, target, heavy, content, bank, bank_ids, target_ids, noisy)[0]
         g, = torch.autograd.grad(sequence, predicted)
         norms = g.reshape(count, -1).norm(dim=-1)
         assert float(norms[3]) > 0 and float(norms.sum() - norms[3]) < 1e-3 * float(norms[3]), norms
@@ -338,13 +343,115 @@ def test_interface_parent_term_above_its_budget_and_its_readings():
         Config.INTERFACE_CONSISTENCY_SAMPLES = 64
         wrong = (bank[1] * layer.dim_norm).reshape(1, 1, -1)
         two_predicted = torch.cat([one, wrong]).clone().requires_grad_(True)
-        metrics = layer._aux_interface_parent(two_predicted, one.repeat(2, 1, 1), torch.tensor([[1.0], [0.01]]), bank, bank_ids,
-                                              torch.zeros(2, 1, dtype=torch.long), torch.zeros(2, dtype=torch.bool))[3]
+        metrics = layer._aux_interface_parent(two_predicted, one.repeat(2, 1, 1), torch.tensor([[1.0], [0.01]]), torch.ones(2, 1),
+                                              bank, bank_ids, torch.zeros(2, 1, dtype=torch.long), torch.zeros(2, dtype=torch.bool))[3]
         assert abs(float(metrics["metric_aux_zero_interface_right_pick"]) - 1.0 / 1.01) < 1e-5
         assert float(metrics["metric_aux_zero_interface_p"]) > 0.9
     finally:
         _restore(saved)
     print("interface parent term above its budget: the same weighted mean, drawn by weight; readings weighted as the loss")
+
+
+def _mock_reader(lower, lengths):
+    """A stand-in for the decode of the level below: the sequence is one fixed linear read-out of
+    the code, the same at every position and blind to the code's first coordinate; the extent is
+    lengths[0] items where that coordinate is positive and lengths[1] where it is not."""
+    probe = torch.zeros(1, Config.COMPRESSION_VECTORS[lower.level], Config.D_MODEL[lower.level])
+    probe[0, 0, 1] = lower.upwards_norm
+    with torch.no_grad():
+        sequence, _ = type(lower).compressed_to_denoised(lower, probe, torch.zeros(1), self_cond=None)
+    length, width = sequence.shape[1], sequence.shape[2]
+    assert max(lengths) * lower.k <= length
+    read = torch.randn(probe.numel() - 1, width, generator=torch.Generator().manual_seed(11))
+
+    def decode(x, t, self_cond=None, **kwargs):
+        flat = x.reshape(x.shape[0], -1).float()
+        out = (flat[:, 1:] @ read).unsqueeze(1).expand(-1, length, -1)
+        items = torch.where(flat[:, 0] > 0, lengths[0], lengths[1]) * lower.k
+        return out, (torch.arange(length)[None, :] < items[:, None]).float()
+    return decode
+
+
+def _check_budget_keeps_the_expected_loss(level):
+    """Children of different lengths whose weights go with their length (short ones heavy, long
+    ones light): the term's expected value is the same whatever the slot budget. Divided by the
+    content of the drawn children it was 2.4 times the scored value in this case."""
+    from test_parent_time_token import _keep, _restore
+    saved = _keep()
+    try:
+        model, _ = _model_and_batch(None, False)
+        layer, lower = model.layers[level], model.layers[level - 1]
+        lower.compressed_to_denoised = _mock_reader(lower, (1, 4))      # this instance only
+        child_dim = Config.COMPRESSION_VECTORS[level - 1] * Config.D_MODEL[level - 1]
+        torch.manual_seed(4)
+        rest = torch.randn(child_dim)
+        rest[0] = 0.0
+        rest = F.normalize(rest, dim=-1) * math.sqrt(1.0 - 0.09)
+        short, long = rest.clone(), rest.clone()
+        short[0], long[0] = 0.3, -0.3
+        nudge = torch.randn(child_dim)
+        nudge[0] = 0.0
+        nudge = 0.05 * F.normalize(nudge, dim=-1)
+        count = 64
+        is_short = torch.arange(count) % 2 == 0
+        target = (torch.where(is_short[:, None], short[None, :], long[None, :]) * layer.dim_norm)[:, None, :]
+        predicted = (target + nudge * layer.dim_norm).clone().requires_grad_(True)
+        bank = F.normalize(torch.stack([short, long] + [torch.randn(child_dim) for _ in range(5)]), dim=-1)
+        bank_ids = torch.arange(7)
+        target_ids = torch.where(is_short, 0, 1)[:, None]
+        weights = torch.where(is_short, 1.0, 0.01)[:, None]
+        content = torch.where(is_short, 1.0, 4.0)[:, None]              # the reference content of each child
+        noisy = torch.zeros(count, dtype=torch.bool)
+        if level > 1:       # the vocabulary of the interface's CE above level 1: codes of the level two below
+            grand_dim = Config.COMPRESSION_VECTORS[level - 2] * Config.D_MODEL[level - 2]
+            lower._last_doc_codes, lower._last_doc_ids = torch.randn(12, grand_dim), torch.arange(12)
+
+        def term():
+            return layer._aux_interface_parent(predicted, target, weights, content, bank, bank_ids, target_ids, noisy)
+
+        Config.INTERFACE_CONSISTENCY_SAMPLES = 10000
+        exact, _, slots, metrics = term()
+        exact = float(exact)
+        assert exact > 0 and float(slots) == count
+        assert abs(float(metrics["metric_aux_interface_content_ratio"]) - 1.0) < 1e-5      # the mock reads the reference content
+        assert float(metrics["metric_aux_interface_content_gap"]) < 1e-5
+        # by hand: sum over the children of weight * p * (content-weighted CE), over the reference content of all
+        g, = torch.autograd.grad(term()[0], predicted)
+        norms = g.reshape(count, -1).norm(dim=-1)
+        assert abs(float(norms[is_short].mean() / norms[~is_short].mean()) - 100.0 / 4.0) < 0.5, "weight 100:1, content 1:4"
+        for cap in (8, 32):
+            Config.INTERFACE_CONSISTENCY_SAMPLES = cap
+            values, ratios = [], []
+            for seed in range(200):
+                torch.manual_seed(1000 + seed)
+                value, _, slots, metrics = term()
+                values.append(float(value))
+                ratios.append(float(metrics["metric_aux_interface_content_ratio"]))
+                assert float(slots) == count
+            mean = sum(values) / len(values)
+            assert abs(mean / exact - 1.0) < 0.03, (level, cap, mean, exact)
+            # the drawn children are the short ones: their content is 0.41 of the average child's,
+            # which is the factor the fixed denominator puts back
+            assert abs(sum(ratios) / len(ratios) - (1.0 + 0.04) / 1.01 / 2.5) < 0.01, sum(ratios) / len(ratios)
+        # equal weights: the same law
+        weights = torch.ones(count, 1)
+        Config.INTERFACE_CONSISTENCY_SAMPLES = 10000
+        exact = float(term()[0])
+        Config.INTERFACE_CONSISTENCY_SAMPLES = 16
+        values = []
+        for seed in range(200):
+            torch.manual_seed(2000 + seed)
+            values.append(float(term()[0]))
+        assert abs(sum(values) / len(values) / exact - 1.0) < 0.03, (level, sum(values) / len(values), exact)
+    finally:
+        _restore(saved)
+
+
+def test_interface_term_budget_keeps_the_expected_loss_for_children_of_different_lengths():
+    _check_budget_keeps_the_expected_loss(1)
+    print("interface parent term, level 1 (reads through level 0): the expected value does not depend on the slot budget")
+    _check_budget_keeps_the_expected_loss(2)
+    print("interface parent term, level 2 (reads through level 1): the same")
 
 
 def _model_and_batch(share, edits, interface=False):

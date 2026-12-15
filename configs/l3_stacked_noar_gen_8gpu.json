@@ -174,7 +174,7 @@
         0.125,
         0.125
     ],
-    "AUX_DECODE_INTERFACE": false,
+    "AUX_DECODE_INTERFACE": true,
     "GEN_ASSEMBLY": "align",
     "INTERFACE_CONSISTENCY_SAMPLES": 128,
     "EXISTS_WEIGHT": [

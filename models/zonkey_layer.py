@@ -2351,8 +2351,8 @@ class ZonkeyLayer(nn.Module):
         return ce, pos
 
     def _aux_interface_parent(self, predicted: torch.Tensor, target: torch.Tensor, slot_weight: torch.Tensor,
-                              bank_codes: torch.Tensor, bank_ids: torch.Tensor, target_ids: torch.Tensor,
-                              noisy: torch.Tensor):
+                              reference_content: torch.Tensor, bank_codes: torch.Tensor, bank_ids: torch.Tensor,
+                              target_ids: torch.Tensor, noisy: torch.Tensor):
         """The interface's parent term for the auxiliary rows: what the level below reads from the
         predicted children [n, slots, D] against what it reads from the true ones, with the level
         below frozen (calculate_interface_consistency_loss, train_parent only).
@@ -2366,17 +2366,27 @@ class ZonkeyLayer(nn.Module):
         budget goes where the weight is (most slots of a window lie beyond its extent, near weight
         0). Never drawn by weight without replacement and then counted alike: there a weight stops
         counting as soon as every slot fits, and a row gated at 0.01 weighs as one gated at 1.
+
+        reference_content [n, slots]: each child's content at the level below, from that level's
+        own window of it (its existence, summed as the content weight is); 0 = no such window,
+        and the slot is not scored. The sequence term sums over the positions of a child, so a
+        long child counts more than a short one, and it is divided by the reference content of
+        ALL the eligible children: a number that does not depend on which of them are drawn.
+        (Divided by the content of the drawn children, the scored and the drawn path estimate
+        different things as soon as long and short children differ in weight.)
         Returns the two terms as weighted means over the slots, the number of candidate slots
         (the terms times slots / all slots of the level are sums over the rows' slots divided by
         the level's), and readings split by `noisy` [n], weighted as the loss is."""
         lower = self.previous_layer
         n, slots, child_dim = predicted.shape
         zero = predicted.sum() * 0.0
-        slot_weights = slot_weight.reshape(-1).detach()
+        reference = reference_content.reshape(-1).detach().float()
+        slot_weights = slot_weight.reshape(-1).detach() * (reference > 0).to(slot_weight.dtype)
         candidates = (slot_weights > 0).nonzero(as_tuple=True)[0]
         count = int(candidates.numel())
         if count == 0:
             return zero, zero, zero.detach(), {}
+        reference_per_slot = reference[candidates].sum() / count        # over ALL the eligible children
         cap = int(Config.INTERFACE_CONSISTENCY_SAMPLES)
         if count > cap:
             of_candidates = slot_weights[candidates].float()
@@ -2410,6 +2420,7 @@ class ZonkeyLayer(nn.Module):
             teacher_ids = (F.normalize(teacher_sequence, p=2, dim=-1) @ table.t()).argmax(-1)
             sequence, _ = calculate_token_loss(teacher_ids, student_sequence, content_weight, lower.previous_layer,
                                                detach_table=True, sample_weight=weight)
+            picked_content = content_weight.sum() + Config.EPS          # what that reduction divided by
             with torch.no_grad():
                 student_ids = (F.normalize(student_sequence.detach(), p=2, dim=-1) @ table.t()).argmax(-1)
                 keep = teacher_real > 0.5
@@ -2427,12 +2438,24 @@ class ZonkeyLayer(nn.Module):
                 student_real, teacher_real = student_real[:, ::lower.k], teacher_real[:, ::lower.k]
                 content_weight = content_weight[:, ::lower.k]
             sequence = self._interface_vocab_ce(lower, student_sequence, teacher_sequence, content_weight, weight)
+            picked_content = content_weight.sum().clamp_min(Config.EPS)  # what that reduction divided by
             with torch.no_grad():
                 cos = F.cosine_similarity(student_sequence.detach(), teacher_sequence, dim=-1)
                 for name, m in (("zero", ~is_noisy), ("noisy", is_noisy)):
                     w_m = content_weight.float() * (reading_weight * m.float())[:, None]
                     if float(w_m.sum()) > 0:
                         metrics["metric_aux_" + name + "_child_cos"] = ((cos.float() * w_m).sum() / w_m.sum()).detach()
+        # The fixed denominator in place of the picked children's content.
+        with torch.no_grad():
+            content_ratio = (picked_content.float() / picked) / reference_per_slot
+            # How far the level below's decode of a true child is from its own window of it, per
+            # child (0 = the same content; a wrong window for a child would show here).
+            child_content = content_weight.float().sum(-1)
+            metrics["metric_aux_interface_content_ratio"] = content_ratio
+            metrics["metric_aux_interface_content_gap"] = (
+                ((child_content - reference[candidates]).abs() * reading_weight).sum()
+                / (reference[candidates] * reading_weight).sum().clamp_min(Config.EPS))
+        sequence = sequence * content_ratio.to(sequence.dtype)
         prob = student_real.clamp(Config.EPS, 1.0 - Config.EPS)
         toward = teacher_real.clamp(Config.EPS, 1.0 - Config.EPS)
         extent = (bce(prob, toward, reduction="none") - bce(toward, toward, reduction="none"))[:, 1:].mean(-1)
@@ -2610,8 +2633,19 @@ class ZonkeyLayer(nn.Module):
                     true_children = self.as_children(seq)
                     real_rows = (true_children.abs().sum(-1) > 0).to(real_c.dtype)
                     slot_weight = real_c.detach() * real_rows * gate.unsqueeze(1)
+                    with torch.no_grad():
+                        # Each child's content at the level below, from that level's own window
+                        # of it (the edit source knows which window a child is): the existence of
+                        # its positions, summed as the interface's content weight is.
+                        child = source.child_rows[rows]
+                        child_real = source.lower.existence[child.clamp_min(0)].float()
+                        child_content = child_real * (child_real > 0.1).float()
+                        if self.previous_layer.k > 1:
+                            child_content = child_content[..., ::self.previous_layer.k]
+                        reference_content = child_content.sum(-1) * (child >= 0).float()
                     if_sequence, if_existence, slots, if_metrics = self._aux_interface_parent(
-                        den_c, true_children, slot_weight, bank["codes"], bank["ids"], bank["target_ids"][rows], noisy)
+                        den_c, true_children, slot_weight, reference_content, bank["codes"], bank["ids"],
+                        bank["target_ids"][rows], noisy)
                     # Means over the rows' slots, each slot weighted once: scaled to the rows' part
                     # of the level's children, as the ordinary interface term stands for all of them.
                     part = slots / exists_all.sum().clamp_min(Config.EPS)

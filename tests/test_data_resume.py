@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np
 import torch
 
-from data.wiki_chars import ShardedShuffleSampler, resume_data_position
+from data.wiki_chars import ShardedShuffleSampler, check_expected_first_batch, resume_data_position
 
 N, SEED, WORLD, BATCH = 6_087_423, 3499666732, 8, 16
 PER_EPOCH = N // (WORLD * BATCH)            # 47,557 steps
@@ -162,6 +162,37 @@ def test_position_and_seed_from_a_checkpoint():
     done = {"epoch": 4, "loops": {"fit_loop": {"epoch_loop.batch_progress": {"current": {"processed": PER_EPOCH}}}}}
     assert resume_data_position(done, N, WORLD * BATCH, SEED)[1:3] == (5, 0)
     print("position = Lightning's epoch and processed count; seed = environment, else the checkpoint's")
+
+
+def test_launch_check_names_its_step():
+    first = FINGERPRINTS[(4, 9772)]
+    os.environ.pop("ZONKEY_EXPECT_FIRST_BATCH", None)
+    assert check_expected_first_batch(first, 200000) is None                       # nothing expected
+    # a bare fingerprint is compared at every start
+    assert check_expected_first_batch(first, 200000, expected=first) is None
+    for step in (200000, 211000):
+        try:
+            check_expected_first_batch(FINGERPRINTS[(4, 9773)], step, expected=first)
+            raise AssertionError("other documents must be refused")
+        except RuntimeError:
+            pass
+    # with its step it holds for the start from that checkpoint only: a restart from a later
+    # checkpoint is not refused by the first launch's value
+    named = "200000:" + first
+    assert check_expected_first_batch(first, 200000, expected=named) is None
+    note = check_expected_first_batch("80ed633dd92780e5", 210000, expected=named)
+    assert note and "not compared" in note
+    try:
+        check_expected_first_batch(FINGERPRINTS[(0, 0)], 200000, expected=named)
+        raise AssertionError("the start from the named step must read the named documents")
+    except RuntimeError:
+        pass
+    os.environ["ZONKEY_EXPECT_FIRST_BATCH"] = named                               # read from the environment
+    try:
+        assert check_expected_first_batch(first, 200000) is None
+    finally:
+        del os.environ["ZONKEY_EXPECT_FIRST_BATCH"]
+    print("launch check: a bare fingerprint at every start, step:fingerprint only at the start from that step")
 
 
 if __name__ == "__main__":
