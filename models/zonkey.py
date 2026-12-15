@@ -21,11 +21,12 @@ METRIC_LOSS_KEYS = frozenset({"avg_bos_prob"})
 
 # Terms added on top of a level's mean (the autoregressive losses, Config.AR_WEIGHT, the
 # existence loss of the estimates read between the Denoiser's layers, Config.EXISTENCE_PER_LAYER,
-# and regularizers, "reg_", e.g. Config.BOS_LOGIT_BAND): they are divided by the number of the
+# regularizers, "reg_", e.g. Config.BOS_LOGIT_BAND, and the auxiliary decoder rows,
+# Config.AUX_DECODE_SHARE): they are divided by the number of the
 # level's other terms, the coefficient a term inside the mean has, but do not enter the mean's
 # count, and they are left out of loss/progress. So every other term keeps exactly the weight it
 # has without them, and loss/progress of a run with them is the same sum as in a run without.
-EXTRA_LOSS_PREFIXES = ("ar_", "layer_", "reg_", "dirty_interface_")
+EXTRA_LOSS_PREFIXES = ("ar_", "layer_", "reg_", "dirty_interface_", "aux_decode_")
 
 ENCODE_PARAM_FRAGMENTS = (
     ".compressor.",
@@ -339,6 +340,15 @@ class PlZonkey(pl.LightningModule):
         checkpoint["schedule_step"] = self._schedule_step()
         checkpoint["text_encoding"] = str(getattr(Config, "TEXT_ENCODING", "latin1")).lower()
         checkpoint["wiki_lang"] = str(getattr(Config, "WIKI_LANG", "20231101.en"))
+        # The document order and the position in it (several GPUs), so that a run restored from
+        # this file continues the order instead of starting it again (scripts/run_trainer.py).
+        # A run on one device reads no seeded order: recorded as such (seed None).
+        sampler = getattr(self, "_data_sampler", None)
+        if getattr(self, "_trainer", None) is not None:
+            progress = self.trainer.fit_loop.epoch_loop.batch_progress.current
+            checkpoint["data_state"] = (
+                sampler.state(self.trainer.current_epoch, progress.processed) if sampler is not None
+                else {"seed": None, "epoch": int(self.trainer.current_epoch), "consumed_batches": int(progress.processed)})
 
     def calibrate_memory(self, num_gpus: int | None = None):
         """Run a worst-case forward+backward pass to measure peak GPU memory.
@@ -813,6 +823,7 @@ class PlZonkey(pl.LightningModule):
         diag = diag_every > 0 and log_step % diag_every == 0
         for layer in self.model.layers:
             layer.diagnostics_this_step = diag
+            layer.aux_step = log_step          # the key of the auxiliary decoder rows' random stream
 
         leveled_compressed, leveled_losses = self.model.forward(batch)
 
@@ -938,7 +949,10 @@ class PlZonkey(pl.LightningModule):
                 with _tb_redirect, self._ema_swapped():
                     for layer in self.model.layers:
                         layer.diagnostics_this_step = False
+                        layer.aux_rows_off = True        # nothing is learnt from this forward
                     leveled_compressed, _ = self.model.forward(batch)
+                    for layer in self.model.layers:
+                        layer.aux_rows_off = False
                     # The real step already pushed its codes; these EMA codes must not be
                     # pushed into the queues at the next step.
                     for layer in self.model.layers:
@@ -1516,6 +1530,7 @@ class Zonkey(nn.Module):
             layer._batch_prefix_hash = prefix_hash_b
             layer._pow_table = pow_tab
             layer._edit_bank = None
+            layer._edit_source = None
 
         fake_negatives = None
         child_spans, child_ids = None, None

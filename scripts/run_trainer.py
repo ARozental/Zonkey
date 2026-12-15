@@ -30,8 +30,12 @@ def run_training(args):
     # One run id for every rank (the checkpoint and TensorBoard directory name).
     run_id = os.environ.setdefault("ZONKEY_RUN_ID", datetime.now().strftime("%Y%m%d-%H%M%S"))
     time_now = datetime.strptime(run_id, "%Y%m%d-%H%M%S")
-    # One document order for every rank, new at every start of a run.
-    data_seed = int(os.environ.setdefault("ZONKEY_DATA_SEED", str(int.from_bytes(os.urandom(4), "little"))))
+    # One document order for every rank (ZONKEY_DATA_SEED; drawn when unset). A run that restores
+    # a checkpoint's trainer state continues that order at the checkpoint's position (see
+    # data.wiki_chars.resume_data_position); every other start reads a new order from its beginning.
+    data_seed = os.environ.get("ZONKEY_DATA_SEED")
+    data_seed = int(data_seed) if data_seed is not None else None
+    resume_data = None
 
     # Initialize TensorBoard writer (rank 0 only)
     tb_writer = make_tb_writer(time_now) if local_rank == 0 else None
@@ -128,6 +132,11 @@ def run_training(args):
             del model
             model = PlZonkey.load_from_checkpoint(str(ckpt_path), writer=tb_writer)
             resume_trainer_state = True
+            if Config.USE_OPTIMIZER_CHECKPOINT:     # the trainer state is restored below: so is the data position
+                fit_state = (checkpoint.get("loops") or {}).get("fit_loop") or {}
+                resume_data = {"epoch": checkpoint.get("epoch"), "global_step": checkpoint.get("global_step"),
+                               "data_state": checkpoint.get("data_state"),
+                               "loops": {"fit_loop": {"epoch_loop.batch_progress": fit_state.get("epoch_loop.batch_progress")}}}
         del checkpoint
     else:
         model = PlZonkey(writer=tb_writer)
@@ -141,7 +150,12 @@ def run_training(args):
 
     # Data & Trainer
     dataloader = create_dataloader(batch_size=Config.BATCH_SIZE, num_workers=Config.NUM_WORKERS,
-                                   world_size=num_gpus, rank=local_rank, seed=data_seed)
+                                   world_size=num_gpus, rank=local_rank, seed=data_seed, resume=resume_data)
+    # The other ranks start at trainer.fit and inherit the environment: they read the same order.
+    # The model keeps the sampler so that its checkpoints record the order and the position.
+    model._data_sampler = dataloader.sampler if hasattr(dataloader.sampler, "state") else None
+    if model._data_sampler is not None:
+        os.environ["ZONKEY_DATA_SEED"] = str(model._data_sampler.seed)
     trainer = pl.Trainer(**make_trainer_config(time_now))
     
     # Pass ckpt_path to trainer.fit() to restore trainer state (global_step, epoch, etc.)

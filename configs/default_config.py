@@ -593,6 +593,23 @@ class Config:
     CLEAN_EDIT_NEGATIVES = False
     EDIT_NEGATIVES_K = 2
     EDIT_NEGATIVES_LIMIT = 256
+    # Auxiliary decoder rows (ZonkeyLayer.calculate_aux_decode_losses). One number or one per
+    # level; None / 0 = off. This share of a level's windows is decoded once more, half at label 0
+    # (as the clean pass) and half at the window's dirty label (as the dirty pass), from a base
+    # moved toward the code of the same window with one item changed, by an angle drawn uniformly
+    # up to the first tie with other content, and must return the window's true children and
+    # extent. The share is a compute budget, the same at every level; the rule itself holds no
+    # chosen number and is the same at every label. Decoder only; its terms are extras, outside
+    # loss/progress; its draws come from their own random stream (AUX_DECODE_SEED), so every other
+    # draw of a run is the same with the rows on or off.
+    AUX_DECODE_SHARE = None
+    AUX_DECODE_SEED = 0
+    # Optional, off: above level 0 the rows also get the interface's parent term, what the level
+    # below reads from the predicted children, the level below frozen (a predicted child can be
+    # nearest its true code and still be read as other text: 99% against 87% at 205k). Every
+    # slot's loss is multiplied once by its weight (existence, the row's gate, p). Off, the rows
+    # have the reconstruction and the extent only.
+    AUX_DECODE_INTERFACE = False
     # Generation-only assembly override (None = use Config.STITCHER / Config.ASSEMBLY as rebuild does;
     # "align" = use existence-weighted 1..L overlap alignment during generation while keeping rebuild
     # on its configured assembly).

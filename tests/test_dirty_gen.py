@@ -115,9 +115,12 @@ def test_fork_config_changes_only_intended_keys():
         "EDIT_NEGATIVES_LIMIT": 256,
         "GEN_ASSEMBLY": "align",
         "SAMPLE_ODE_BELOW_T": [0.0, 0.15, 0.15],
+        "AUX_DECODE_SHARE": [0.125, 0.125, 0.125],
+        "AUX_DECODE_INTERFACE": False,
     }, added
     assert changed == {
         "LR_DECAY_STEPS": (125000, 200000),
+        "MAX_STEPS": (200000, 300000),
         "COMPRESSION_PENALTY": ([0.5, 0.5, 0.4], [0.5, 0.4, 0.4]),
         "SAMPLE_STEPS": ([30, 400, 400], [30, 150, 50]),
         "SAMPLE_RENOISE_SCALE": ([1.0, 0.8, 0.8], [1.0, 1.0, 1.0]),
@@ -140,6 +143,8 @@ def test_l2_2gpu_baseline_config_matches_l3_slice():
         "EDIT_NEGATIVES_K",
         "EDIT_NEGATIVES_LIMIT",
         "GEN_ASSEMBLY",
+        "AUX_DECODE_SHARE",
+        "AUX_DECODE_INTERFACE",
     }
     assert set(l3.keys()) - set(l2.keys()) <= l3_only_keys, f"Unexpected L3-only keys: {set(l3) - set(l2)}"
     assert not (set(l2.keys()) - set(l3.keys())), f"Unexpected L2-only keys: {set(l2) - set(l3)}"
@@ -157,7 +162,7 @@ def test_l2_2gpu_baseline_config_matches_l3_slice():
         "AGENT_LEVELS": (3, 2),
         "NUM_GPUS": (8, 2),
         "LR_DECAY_STEPS": (200000, 60000),
-        "MAX_STEPS": (200000, 60000),
+        "MAX_STEPS": (300000, 60000),
     }, diffs
     print("l2 2gpu baseline config: exact 2-level slice of l3_stacked_noar_gen_8gpu on shared keys")
 

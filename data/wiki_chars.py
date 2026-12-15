@@ -231,32 +231,136 @@ class WikipediaCharsDataset(Dataset):
         }
 
 
+def documents_fingerprint(ids) -> str:
+    """First 16 hex digits of SHA-256 over document indices as little-endian int64. For one
+    step's documents in the order's own sequence (before the split by rank) this is the value a
+    launch prints and ZONKEY_EXPECT_FIRST_BATCH is compared with."""
+    import hashlib
+    return hashlib.sha256(np.asarray(ids, dtype="<i8").tobytes()).hexdigest()[:16]
+
+
 class ShardedShuffleSampler(torch.utils.data.Sampler):
     """Several GPUs (Config.NUM_GPUS): every rank builds the SAME shuffled order of all documents
     (from the seed and the epoch) and takes every world_size-th one, so the documents of a step
     are disjoint between the GPUs and an epoch reads the data once. The order is cut to a whole
     number of batches per rank: the ranks meet in every step to average their gradients, so they
-    must take the same number of steps. The seed is drawn once per start of a run (run_trainer),
-    so a resumed run does not replay the order it was interrupted in."""
+    must take the same number of steps.
 
-    def __init__(self, num_documents: int, world_size: int, rank: int, batch_size: int, seed: int):
+    Resume (start_epoch, start_batch): a run restored in the middle of an epoch continues that
+    epoch's order behind the global batches (world_size * batch_size documents each) it had
+    already taken, instead of starting the order again. Lightning builds the first iterator
+    before it calls set_epoch and keeps counting the epoch's batches from the restored count
+    without moving the data, so the position has to be known here, at construction. It holds for
+    every iterator of the resumed epoch and is dropped when the epoch changes. len() stays the
+    whole epoch: Lightning ends the epoch when its restored count reaches it.
+    identity: what the documents are (create_dataloader), recorded with the order."""
+
+    def __init__(self, num_documents: int, world_size: int, rank: int, batch_size: int, seed: int,
+                 start_epoch: int = 0, start_batch: int = 0, identity: dict | None = None):
         assert 0 <= rank < world_size
         self.num_documents, self.world_size, self.rank, self.seed = int(num_documents), int(world_size), int(rank), int(seed)
-        self.per_rank = (self.num_documents // (self.world_size * int(batch_size))) * int(batch_size)
+        self.batch_size = int(batch_size)
+        self.global_batch = self.world_size * self.batch_size
+        self.batches_per_epoch = self.num_documents // self.global_batch
+        self.per_rank = self.batches_per_epoch * self.batch_size
         assert self.per_rank > 0, "fewer documents than one batch per rank"
-        self.epoch = 0
+        self.epoch = int(start_epoch)
+        self._resume_epoch, self._resume_batch = int(start_epoch), int(start_batch)
+        assert 0 <= self._resume_batch < self.batches_per_epoch, (
+            f"start_batch {start_batch} is outside the epoch's {self.batches_per_epoch} batches")
+        self.identity = dict(identity) if identity else None
 
     def set_epoch(self, epoch: int) -> None:       # Lightning calls this at the start of every epoch
-        self.epoch = int(epoch)
+        epoch = int(epoch)
+        if epoch != self._resume_epoch:
+            self._resume_batch = 0                 # only the resumed epoch starts behind its beginning
+        self.epoch = epoch
 
     def __len__(self) -> int:
         return self.per_rank
 
-    def __iter__(self):
+    def global_order(self) -> torch.Tensor:
+        """The documents this epoch still reads, in global order (before the split by rank)."""
         generator = torch.Generator()
         generator.manual_seed(self.seed + self.epoch)
         order = torch.randperm(self.num_documents, generator=generator)
-        return iter(order[: self.per_rank * self.world_size][self.rank :: self.world_size].tolist())
+        skip = self._resume_batch if self.epoch == self._resume_epoch else 0
+        return order[skip * self.global_batch: self.batches_per_epoch * self.global_batch]
+
+    def __iter__(self):
+        return iter(self.global_order()[self.rank:: self.world_size].tolist())
+
+    def first_step_fingerprint(self) -> str:
+        """documents_fingerprint of the next step this epoch reads (all ranks together)."""
+        return documents_fingerprint(self.global_order()[: self.global_batch].tolist())
+
+    def state(self, epoch: int, consumed_batches: int) -> dict:
+        """What a checkpoint needs to continue this order (PlZonkey.on_save_checkpoint)."""
+        return {"seed": self.seed, "epoch": int(epoch), "consumed_batches": int(consumed_batches),
+                "num_documents": self.num_documents, "global_batch": self.global_batch,
+                "batches_per_epoch": self.batches_per_epoch, "identity": self.identity}
+
+
+def resume_data_position(checkpoint: dict, num_documents: int, global_batch: int, explicit_seed: int | None,
+                         identity: dict | None = None):
+    """(seed or None, start_epoch, start_batch, note) for a run that restores the trainer state of
+    `checkpoint`. The position is Lightning's own count: the epoch, and the batches of it whose
+    optimizer step the checkpoint already holds ("processed"; a checkpoint written at the end of
+    a batch has "completed" one lower). The seed is the explicit one (ZONKEY_DATA_SEED) or the
+    one the checkpoint recorded.
+
+    Refused, because the batch count would not name the same documents: a checkpoint whose
+    recorded geometry or documents (identity) differ from this run's (ZONKEY_ALLOW_DATA_MISMATCH=1
+    continues anyway), and a checkpoint without any record (written before the order was
+    recorded) when no seed is given (ZONKEY_NEW_DATA_ORDER=1 starts a new order on purpose; the
+    seed is then None). A checkpoint of a run on one device records that it read no seeded order:
+    a new order starts. A new order still skips the batches Lightning has counted, so the epoch
+    ends where its counters say."""
+    batches_per_epoch = int(num_documents) // int(global_batch)
+    epoch = int(checkpoint.get("epoch", 0) or 0)
+    fit = (checkpoint.get("loops") or {}).get("fit_loop") or {}
+    current = (fit.get("epoch_loop.batch_progress") or {}).get("current") or {}
+    saved = checkpoint.get("data_state")
+    if "processed" in current:
+        batch = int(current["processed"])
+    elif saved is not None:
+        batch = int(saved.get("consumed_batches", 0))
+    else:
+        batch = int(checkpoint.get("global_step", 0) or 0) - epoch * batches_per_epoch
+    if saved is not None:
+        mismatch = {k: (saved.get(k), v) for k, v in (("num_documents", int(num_documents)), ("global_batch", int(global_batch)))
+                    if saved.get(k) is not None and int(saved[k]) != v}
+        was, now = saved.get("identity") or {}, identity or {}
+        for k in sorted(set(was) & set(now)):
+            if k != "fingerprint" and was[k] is not None and now[k] is not None and was[k] != now[k]:
+                mismatch[k] = (was[k], now[k])
+        if mismatch and os.environ.get("ZONKEY_ALLOW_DATA_MISMATCH") != "1":
+            raise RuntimeError(
+                f"The checkpoint's document order was recorded on other data than this run reads (recorded, now): "
+                f"{mismatch}. Its position does not name the same documents. Set ZONKEY_ALLOW_DATA_MISMATCH=1 to "
+                f"continue with a new order from that batch count.")
+        if was.get("fingerprint") and now.get("fingerprint") and was["fingerprint"] != now["fingerprint"]:
+            print(f"WARNING: the dataset's fingerprint differs from the checkpoint's ({was['fingerprint']} -> "
+                  f"{now['fingerprint']}); same size and settings, so the order is continued.")
+    if not 0 <= batch < batches_per_epoch:          # written exactly at an epoch's end: the next epoch starts
+        epoch, batch = epoch + (1 if batch >= batches_per_epoch else 0), 0
+    seed, note = explicit_seed, "seed given (ZONKEY_DATA_SEED)"
+    recorded = int(saved["seed"]) if saved is not None and saved.get("seed") is not None else None
+    if seed is None and recorded is not None:
+        seed, note = recorded, "seed from the checkpoint"
+    elif seed is None and saved is not None:
+        # written by a run on one device, which reads no seeded order: there is none to continue
+        note = "the checkpoint's run read no seeded order (one device): a new document order starts"
+    elif seed is None:
+        if os.environ.get("ZONKEY_NEW_DATA_ORDER") != "1":
+            raise RuntimeError(
+                "This checkpoint records no document order and ZONKEY_DATA_SEED is not set, so the order it was "
+                "interrupted in cannot be continued. Set ZONKEY_DATA_SEED to the seed of the run that wrote it, or "
+                "ZONKEY_NEW_DATA_ORDER=1 to start a new order on purpose.")
+        note = "NEW document order on purpose (ZONKEY_NEW_DATA_ORDER=1)"
+    elif recorded is not None and recorded != int(seed):
+        note = f"seed given (ZONKEY_DATA_SEED) differs from the checkpoint's {recorded}: a NEW document order"
+    return seed, epoch, batch, note
 
 
 def create_dataloader(
@@ -267,8 +371,14 @@ def create_dataloader(
     max_doc_length: int | None = None,
     world_size: int = 1,
     rank: int = 0,
-    seed: int = 0,
+    seed: int | None = 0,
+    start_epoch: int = 0,
+    start_batch: int = 0,
+    resume: dict | None = None,
 ) -> torch.utils.data.DataLoader:
+    # seed (several GPUs): the document order; None draws one. resume: the trainer state of the
+    # checkpoint this run restores (its "epoch", "loops", "global_step" and "data_state" entries):
+    # the order then continues at the checkpoint's position (resume_data_position).
     dataset = WikipediaCharsDataset(max_examples=max_examples, max_doc_length=max_doc_length)
     unit = "UTF-8 bytes" if dataset.encoding != "latin1" else "characters"
     mode_desc = (
@@ -284,7 +394,31 @@ def create_dataloader(
     collate_fn = partial(collate_char)
     sampler = None
     if world_size > 1:
-        sampler = ShardedShuffleSampler(len(dataset), world_size, rank, batch_size, seed)
+        # What the documents are, recorded with the order in every checkpoint and compared on resume.
+        identity = {"wiki_lang": str(getattr(Config, "WIKI_LANG", "20231101.en")), "encoding": dataset.encoding,
+                    "max_doc_length": dataset.max_doc_length, "chunk_long_docs": dataset.chunk_long_docs,
+                    "chunk_min_bytes": dataset.chunk_min_bytes if dataset.chunk_long_docs else None,
+                    "max_examples": max_examples,
+                    "fingerprint": getattr(dataset.wiki_dataset, "_fingerprint", None)}
+        note = None
+        if resume is not None:
+            seed, start_epoch, start_batch, note = resume_data_position(
+                resume, len(dataset), world_size * batch_size, seed, identity=identity)
+        if seed is None:
+            seed = int.from_bytes(os.urandom(4), "little")
+        sampler = ShardedShuffleSampler(len(dataset), world_size, rank, batch_size, seed,
+                                        start_epoch=start_epoch, start_batch=start_batch, identity=identity)
+        # The launch check: the documents of the first step, as one value. ZONKEY_EXPECT_FIRST_BATCH
+        # refuses a start that would read other documents than the handoff names.
+        first = sampler.first_step_fingerprint()
+        if rank == 0:
+            print(f"Data order: seed {seed} ({note or 'new run'}), epoch {start_epoch}, global batch {start_batch} of "
+                  f"{sampler.batches_per_epoch} ({sampler.batches_per_epoch - start_batch} remain in this epoch); "
+                  f"the first step reads documents {first}")
+        expected = os.environ.get("ZONKEY_EXPECT_FIRST_BATCH")
+        if expected and expected.strip().lower() != first:
+            raise RuntimeError(f"The first step would read documents {first}, ZONKEY_EXPECT_FIRST_BATCH is {expected}: "
+                               f"seed {seed}, epoch {start_epoch}, global batch {start_batch}.")
 
     return torch.utils.data.DataLoader(
         dataset,

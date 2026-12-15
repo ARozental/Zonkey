@@ -84,8 +84,15 @@ def _donors(source: _Source, row: torch.Tensor, slots: torch.Tensor):
     return idx, ok.any(dim=-1)
 
 
-def _encode_edits(layer, source: _Source, rows: torch.Tensor, count: int):
-    """Change one complete child per candidate, recursively down to one byte."""
+def _encode_edits(layer, source: _Source, rows: torch.Tensor, count: int,
+                  fine_depth: int | None = None, fine: torch.Tensor | None = None):
+    """Change one complete child per candidate, recursively down to one byte.
+
+    fine_depth: how many levels a fine edit may descend. None: down to one byte (the
+    negatives' rule). 1: one item inside the drawn child changes and nothing below it (the
+    auxiliary decoder rows' rule, local_edit_codes). 0: whole items only.
+    fine: [n, count] bool, the candidates that are fine edits. None: the first half of every
+    row's candidates."""
     n = rows.numel()
     slots, valid = _draw(source.weights[rows], count, distinct=layer.level == 0)
     slots = slots.reshape(-1)
@@ -96,19 +103,24 @@ def _encode_edits(layer, source: _Source, rows: torch.Tensor, count: int):
     donor_idx, donor_ok = _donors(source, row, slots)
     replacement = items.flatten(0, 1)[donor_idx]
 
-    if source.lower is not None:
+    if source.lower is not None and (fine_depth is None or fine_depth > 0):
         # Half of the alternatives change an item *inside* this specific child.
         # Descend by source occurrence, never by nearest code or text hash.
-        num_fine = (count + 1) // 2
-        fine = torch.arange(n * count, device=rows.device).view(n, count)[:, :num_fine].reshape(-1)
-        child = source.child_rows[row[fine], slots[fine]]
-        edits, usable = _encode_edits(layer.previous_layer, source.lower, child.clamp_min(0), 1)
-        usable = usable.view(-1) & (child >= 0)
-        norm = original[fine].norm(dim=-1, keepdim=True)
-        edited = F.normalize(edits[:, 0], dim=-1) * norm
-        replacement[fine] = edited.to(replacement.dtype)
-        # Don't silently count a whole-item fallback as a fine edit.
-        donor_ok[fine] = usable
+        if fine is None:
+            num_fine = (count + 1) // 2
+            fine = torch.arange(n * count, device=rows.device).view(n, count)[:, :num_fine].reshape(-1)
+        else:
+            fine = fine.reshape(-1).nonzero(as_tuple=True)[0]
+        if fine.numel():
+            child = source.child_rows[row[fine], slots[fine]]
+            edits, usable = _encode_edits(layer.previous_layer, source.lower, child.clamp_min(0), 1,
+                                          fine_depth=None if fine_depth is None else fine_depth - 1)
+            usable = usable.view(-1) & (child >= 0)
+            norm = original[fine].norm(dim=-1, keepdim=True)
+            edited = F.normalize(edits[:, 0], dim=-1) * norm
+            replacement[fine] = edited.to(replacement.dtype)
+            # Don't silently count a whole-item fallback as a fine edit.
+            donor_ok[fine] = usable
 
     valid &= donor_ok & (replacement != original).any(dim=-1)
     mutated = items[row]  # advanced indexing makes a copy, preserving the original
@@ -125,22 +137,24 @@ def _encode_edits(layer, source: _Source, rows: torch.Tensor, count: int):
 
 
 @torch.no_grad()
-def make_edit_negatives(
+def build_edit_source(
     layer, all_sentence_vectors, is_real_inferred, all_p_exist_share,
     all_bos_starts, all_owned_end, all_tokens, child_ids, original_position,
-    num_sentences_per_doc, *, limit: int, count: int, lower: EditBank | None = None,
-) -> EditBank | None:
-    """Build a bounded per-occurrence bank before passing the codes up one level.
+    num_sentences_per_doc, lower_source: "_Source | None" = None,
+) -> "_Source | None":
+    """This forward's windows of one level as a place to make local edits: which items a
+    window owns (a whole item, a majority Splitter share), what they are, and for levels >= 1
+    which window of the level below each of them is. Detached. No random draw.
 
     Inputs are the Splitter outputs *before* the first denoise. At k>1 the
     document positions and child IDs have already been expanded to k tokens.
-    Output is indexed like _pack_for_next_level, with empty slots masked out.
-    """
+    None when there is nothing to edit (no windows, or a level above the first without the
+    source of the level below or without child ids)."""
     windows = all_sentence_vectors.detach()
     n, length, _ = windows.shape
-    if not n or count <= 0 or limit <= 0:
+    if not n:
         return None
-    if layer.level > 0 and (lower is None or child_ids is None):
+    if layer.level > 0 and (lower_source is None or child_ids is None):
         # Never label a second whole-child draw as a recursive byte edit.
         return None
 
@@ -170,13 +184,49 @@ def make_edit_negatives(
         pos = pos.clamp(0, child_ids.shape[1] - 1)
         ids = child_ids[doc, pos] // k
         owned &= in_range & (ids >= 0)
-        child_rows = lower.source.row_at[doc, pos // k]
+        child_rows = lower_source.row_at[doc, pos // k]
         owned &= child_rows >= 0
 
     # Binary eligibility also makes the donor pool uniform over occurrences.
     weights = (owned & (all_p_exist_share[:, ::k] > 0.5)).float()
-    source = _Source(windows, is_real_inferred.detach(), weights, ids, byte_groups, child_rows,
-                     row_at, lower.source if lower is not None else None)
+    return _Source(windows, is_real_inferred.detach(), weights, ids, byte_groups, child_rows,
+                   row_at, lower_source)
+
+
+@torch.no_grad()
+def local_edit_codes(layer, source: _Source, rows: torch.Tensor, fine: torch.Tensor):
+    """One edited code per window in `rows` [n], for the auxiliary decoder rows.
+
+    A uniformly drawn owned item of the window is replaced by another real item of the batch
+    (fine False), or, at levels >= 1 (fine True), one item INSIDE it is: one level down and no
+    further. At level 0 both are one byte. The window keeps its boundaries and its existence.
+    Returns unit codes [n, dim] (zero where no valid edit exists) and valid [n]."""
+    codes, valid = _encode_edits(layer, source, rows, 1, fine_depth=1, fine=fine.reshape(-1, 1))
+    return codes[:, 0], valid[:, 0]
+
+
+@torch.no_grad()
+def make_edit_negatives(
+    layer, all_sentence_vectors, is_real_inferred, all_p_exist_share,
+    all_bos_starts, all_owned_end, all_tokens, child_ids, original_position,
+    num_sentences_per_doc, *, limit: int, count: int, lower: EditBank | None = None,
+) -> EditBank | None:
+    """Build a bounded per-occurrence bank before passing the codes up one level.
+
+    Inputs as build_edit_source. Output is indexed like _pack_for_next_level, with empty
+    slots masked out.
+    """
+    n = all_sentence_vectors.shape[0]
+    if not n or count <= 0 or limit <= 0:
+        return None
+    if layer.level > 0 and (lower is None or child_ids is None):
+        # Never label a second whole-child draw as a recursive byte edit.
+        return None
+    source = build_edit_source(
+        layer, all_sentence_vectors, is_real_inferred, all_p_exist_share, all_bos_starts, all_owned_end,
+        all_tokens, child_ids, original_position, num_sentences_per_doc,
+        lower.source if lower is not None else None)
+    weights, row_at, device = source.weights, source.row_at, source.windows.device
     # Draw by eligible item count without replacement. If fewer than limit
     # rows qualify, _draw in _encode_edits invalidates the empty ones.
     mass = weights.sum(-1)

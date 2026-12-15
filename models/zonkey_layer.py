@@ -1,4 +1,5 @@
 import contextlib
+import os
 import torch
 import torch.nn as nn
 from configs.default_config import Config
@@ -7,8 +8,8 @@ import models.transformer as _transformer
 from typing import Tuple, Optional
 import math
 import torch.nn.functional as F
-from losses.reconstruction import calculate_reconstruction_loss,calculate_token_loss,gathered_dot
-from models.edit_negatives import make_edit_negatives
+from losses.reconstruction import calculate_reconstruction_loss,calculate_token_loss,gathered_dot,_regression_blend
+from models.edit_negatives import make_edit_negatives, build_edit_source, local_edit_codes
 from utils.helper_functions import calculate_mean_similarity,expected_l2_norm,calculate_spherical_uniformity_loss,compute_improved_coverage_loss,arc_cosine_similarity_seq,compute_isotropy_loss
 from splitter.segment_splitter import SegmentSplitter, child_tokens
 from splitter.stitcher import Stitcher
@@ -51,6 +52,15 @@ def _level_value(name: str, level: int, default=0.0):
     if values is None or level < 0 or level >= len(values) or values[level] is None:
         return default
     return values[level]
+
+
+def _aux_decode_on() -> bool:
+    """The auxiliary decoder rows (Config.AUX_DECODE_SHARE) are on at some level."""
+    share = getattr(Config, "AUX_DECODE_SHARE", None)
+    if share is None:
+        return False
+    values = share if isinstance(share, (list, tuple)) else [share]
+    return any(v is not None and float(v) > 0 for v in values)
 
 
 def draw_mlm_negatives(sample_probs, positive_ix, num_negatives, content=None, rounds=64):
@@ -307,6 +317,14 @@ class ZonkeyLayer(nn.Module):
         self.diagnostics_this_step = False
         # A frozen level only encodes (no losses, no gradient); see forward.
         self.frozen = False
+        # The auxiliary decoder rows (Config.AUX_DECODE_SHARE): this forward's windows as a place to
+        # make local edits (_build_edit_bank), and the step their random stream is keyed by
+        # (PlZonkey.training_step sets it; a forward outside the trainer counts its own calls).
+        self._edit_source = None
+        self.aux_step = None
+        self._aux_calls = 0
+        # Set around a forward nothing is learnt from (the sample prints): no rows, no work, no draws.
+        self.aux_rows_off = False
 
 
 
@@ -2189,6 +2207,453 @@ class ZonkeyLayer(nn.Module):
                 out_metrics["metric_terminal_" + mk[len("metric_"):]] = mv
         return seq_loss, ex_loss, out_metrics
 
+    @contextlib.contextmanager
+    def _aux_random_stream(self):
+        """The auxiliary decoder rows draw from a random stream of their own, keyed by the seed,
+        the level, the rank and the training step: a restored run draws what the uninterrupted
+        one would. The main stream (CPU and this rank's GPU) is put back exactly as it was, so a
+        run with the rows on makes every other draw as a run without them does."""
+        device = self.null_self_cond.device
+        on_cuda = device.type == "cuda"
+        main_cpu = torch.get_rng_state()
+        main_cuda = torch.cuda.get_rng_state(device) if on_cuda else None
+        step = self.aux_step
+        if step is None:
+            step = self._aux_calls
+            self._aux_calls += 1
+        rank = int(os.environ.get("LOCAL_RANK", "0") or 0)
+        key = (int(getattr(Config, "AUX_DECODE_SEED", 0) or 0) * 2654435761 + int(step) * 1000003
+               + (self.level + 1) * 7919 + rank * 104729) % (2 ** 63 - 1)
+        try:
+            torch.manual_seed(key)
+            yield
+        finally:
+            torch.set_rng_state(main_cpu)
+            if on_cuda:
+                torch.cuda.set_rng_state(main_cuda, device)
+
+    @torch.no_grad()
+    def _identifiability_rows(self, estimate: torch.Tensor, rows: torch.Tensor, codes: torch.Tensor,
+                              ids: torch.Tensor) -> torch.Tensor:
+        """_identifiability for the estimates of the windows `rows` only [n], scored against the
+        reference pool of the ordinary passes: the window's own clean code and IDENTIFIABILITY_POOL
+        - 1 codes drawn from ALL of the batch's clean `codes` [windows], same content counted as
+        the same source. (Scored among the few rows themselves the gate would be near 1 whatever
+        the estimate says: with one row it is 1.)"""
+        n, m = estimate.shape[0], codes.shape[0]
+        e = F.normalize(estimate.reshape(n, -1).float(), p=2, dim=-1)
+        c = F.normalize(codes.reshape(m, -1).float(), p=2, dim=-1)
+        pools, level = getattr(Config, "IDENTIFIABILITY_POOL", None), getattr(self, "level", None)
+        pool = pools[level] if pools is not None and level is not None and level < len(pools) else None
+        if pool is None or int(pool) <= 0 or m <= int(pool):
+            idx = torch.arange(m, device=e.device)
+        else:
+            idx = torch.randperm(m, device=e.device)[:int(pool) - 1]
+        own = 2 * torch.atanh((e * c[rows]).sum(-1).clamp(-1 + 1e-6, 1 - 1e-6))
+        others = 2 * torch.atanh((e @ c[idx].t()).clamp(-1 + 1e-6, 1 - 1e-6))
+        others = others.masked_fill(idx[None, :] == rows[:, None], float("-inf"))   # own code drawn: count it once
+        probs = torch.softmax(torch.cat([own[:, None], others], dim=-1), dim=-1)
+        own_ids = ids[rows]
+        same_source = (ids[idx][None, :] == own_ids[:, None]) & (own_ids[:, None] >= 0)
+        return (probs[:, 0] + (probs[:, 1:] * same_source.to(probs.dtype)).sum(-1)).clamp(0.0, 1.0)
+
+    @staticmethod
+    @torch.no_grad()
+    def _aux_first_tie_base(code: torch.Tensor, edit: torch.Tensor, own_ids: torch.Tensor,
+                            pool: torch.Tensor, pool_ids: torch.Tensor):
+        """A point between a window's code and the code of the same window with one item changed,
+        drawn uniformly on the arc from the code up to the first tie.
+
+        code, edit [n, dim] unit vectors; pool [m, dim] unit vectors, the codes seen in this batch
+        and in the queue, with their content ids pool_ids (-1 = empty). With h the unit tangent at
+        the code toward the edit, the point a radians along the arc is cos(a) code + sin(a) h. It
+        is as near a competitor z as the code where (1 - code.z) cos(a) = (h.z) sin(a), i.e. at
+        a = atan2(1 - code.z, h.z) for h.z > 0. Competitors are the edit itself (its tie is at half
+        the angle to it) and every pool code of other content. The move stops before the first
+        tie, so the window's own code is the nearest one known at the drawn point, and nothing in
+        the rule is a chosen number.
+        Returns the unit point [n, dim], the move, the first tie, the edit's own tie (radians,
+        [n] each), valid [n] (a real direction and room to move: a window tied with other content
+        at its own code has none) and whether a pool code, not the edit, set the tie [n]."""
+        # In float64 whatever the inputs: 1 - cos of a competitor one degree away is 1.5e-4, and a
+        # float32 matmul may run in TF32 on the GPU (scripts/train.py sets matmul precision
+        # "high"), ten bits of mantissa, which cannot place such a tie.
+        out_dtype = code.dtype
+        code = F.normalize(code.double(), p=2, dim=-1)
+        edit = F.normalize(edit.double(), p=2, dim=-1)
+        pool = F.normalize(pool.double(), p=2, dim=-1)
+        cos_edit = (code * edit).sum(-1, keepdim=True)
+        tangent = edit - cos_edit * code
+        tangent_norm = tangent.norm(dim=-1, keepdim=True)
+        h = tangent / tangent_norm.clamp_min(1e-300)
+        tie_edit = torch.atan2((1.0 - cos_edit.squeeze(-1)).clamp_min(0.0), (h * edit).sum(-1).clamp_min(1e-300))
+        code_pool = code @ pool.t()
+        other = (pool_ids[None, :] != own_ids[:, None]) & (pool_ids[None, :] >= 0)
+        ahead = h @ pool.t()
+        tie_pool = torch.atan2((1.0 - code_pool).clamp_min(0.0), ahead.clamp_min(1e-300))
+        tie_pool = torch.where(other & (ahead > 0), tie_pool, torch.full_like(tie_pool, math.pi)).amin(dim=-1)
+        tie = torch.minimum(tie_edit, tie_pool)
+        move = torch.rand(code.shape[0], device=code.device, dtype=code.dtype) * tie
+        point = F.normalize(torch.cos(move)[:, None] * code + torch.sin(move)[:, None] * h, p=2, dim=-1)
+        # other content at this very code (within a thousandth of a degree): no cell of its own
+        tied = (other & ((1.0 - code_pool) < 1e-10)).any(dim=-1)
+        valid = (tangent_norm.squeeze(-1) > 1e-9) & torch.isfinite(tie) & (tie > 1e-9) & ~tied
+        return point.to(out_dtype), move.to(out_dtype), tie.to(out_dtype), tie_edit.to(out_dtype), valid, tie_pool < tie_edit
+
+    def _aux_child_ce(self, predicted: torch.Tensor, rows: torch.Tensor, targets: torch.Tensor,
+                      exists: torch.Tensor, source_ids: Optional[torch.Tensor],
+                      fake_negatives: Optional[torch.Tensor], extra_sim: Optional[torch.Tensor],
+                      noise_level: torch.Tensor, num_negatives: int = 63):
+        """The reconstruction CE of calculate_reconstruction_loss for the predicted children of
+        the windows `rows` only: predicted [n, slots, D] against their true children, with the
+        random negatives drawn from the children of ALL windows (targets [windows, slots, D],
+        detached; exists [windows, slots] their existence; source_ids as there), the fake
+        negatives and extra_sim [n, slots, K] (mined neighbours). A pool made of the few rows'
+        own children would be another, easier task that changes with their number.
+        Returns the per-slot loss and the cosine to the true child, [n, slots] each."""
+        n, slots, hidden = predicted.shape
+        N = n * slots
+        device = predicted.device
+        own = (rows[:, None] * slots + torch.arange(slots, device=device)[None, :]).reshape(N)
+        t_n = F.normalize(targets.reshape(-1, hidden), p=2, dim=-1)
+        d_n = F.normalize(predicted.reshape(N, hidden), p=2, dim=-1)
+        probs = exists.reshape(-1).float()
+        probs = probs / (probs.sum() + Config.EPS)
+        sampled = torch.multinomial(probs, N * num_negatives, replacement=True).reshape(N, num_negatives)
+        if source_ids is not None:
+            src = source_ids.reshape(-1).to(device)
+            own_src = src[own].unsqueeze(1)
+
+            def collisions(idx):
+                return src[idx] == own_src
+        else:
+            def collisions(idx):
+                return idx == own.unsqueeze(1)
+        mask = collisions(sampled)
+        for _ in range(64):
+            if not bool(mask.any()):
+                break
+            sampled[mask] = torch.multinomial(probs, int(mask.sum().item()), replacement=True)
+            mask = collisions(sampled)
+        pos = (d_n * t_n[own]).sum(-1)
+        neg = gathered_dot(d_n, t_n, sampled)
+        if fake_negatives is not None and fake_negatives.shape[0] > 0:
+            neg = torch.cat([neg, d_n @ F.normalize(fake_negatives.detach(), p=2, dim=-1).T], dim=1)
+        if extra_sim is not None and extra_sim.shape[-1] > 0:
+            neg = torch.cat([neg, extra_sim.reshape(N, -1).to(neg.dtype)], dim=1)
+        logits = 2 * torch.atanh(torch.clamp(torch.cat([pos.unsqueeze(1), neg], dim=1), min=Config.EPS - 1, max=1 - Config.EPS))
+        ce = F.cross_entropy(logits, torch.zeros(N, dtype=torch.long, device=device), reduction="none").reshape(n, slots)
+        pos = pos.reshape(n, slots)
+        ce = _regression_blend(ce, pos, noise_level, Config.REGRESSION_T_POWER)
+        direct_w = float(getattr(Config, "DIRECT_COSINE_WEIGHT", 0.0))
+        if direct_w != 0.0:
+            ce = ce + direct_w * (1.0 - pos)
+        return ce, pos
+
+    def _aux_interface_parent(self, predicted: torch.Tensor, target: torch.Tensor, slot_weight: torch.Tensor,
+                              bank_codes: torch.Tensor, bank_ids: torch.Tensor, target_ids: torch.Tensor,
+                              noisy: torch.Tensor):
+        """The interface's parent term for the auxiliary rows: what the level below reads from the
+        predicted children [n, slots, D] against what it reads from the true ones, with the level
+        below frozen (calculate_interface_consistency_loss, train_parent only).
+
+        slot_weight [n, slots]: the decode's existence on real targets times the row's gate. It
+        weighs each slot's loss once, in the sequence and in the extent term, together with p (the
+        probability of the true child under the bank). Up to INTERFACE_CONSISTENCY_SAMPLES slots
+        all of them are scored, each multiplied by its weight. Above it the slots are drawn by
+        weight WITH replacement and every draw counts alike, standing for total weight / number of
+        slots: the mean over the draws estimates the same weighted mean without bias, and the
+        budget goes where the weight is (most slots of a window lie beyond its extent, near weight
+        0). Never drawn by weight without replacement and then counted alike: there a weight stops
+        counting as soon as every slot fits, and a row gated at 0.01 weighs as one gated at 1.
+        Returns the two terms as weighted means over the slots, the number of candidate slots
+        (the terms times slots / all slots of the level are sums over the rows' slots divided by
+        the level's), and readings split by `noisy` [n], weighted as the loss is."""
+        lower = self.previous_layer
+        n, slots, child_dim = predicted.shape
+        zero = predicted.sum() * 0.0
+        slot_weights = slot_weight.reshape(-1).detach()
+        candidates = (slot_weights > 0).nonzero(as_tuple=True)[0]
+        count = int(candidates.numel())
+        if count == 0:
+            return zero, zero, zero.detach(), {}
+        cap = int(Config.INTERFACE_CONSISTENCY_SAMPLES)
+        if count > cap:
+            of_candidates = slot_weights[candidates].float()
+            candidates = candidates[torch.multinomial(of_candidates, cap, replacement=True)]
+            multiplier = (of_candidates.sum() / count).expand(cap).to(slot_weights.dtype)
+        else:
+            multiplier = slot_weights[candidates]
+        picked = candidates.numel()
+        reading_weight = multiplier.float()
+        is_noisy = noisy[candidates // slots]
+        predicted_flat = predicted.reshape(-1, child_dim)[candidates]
+        student_in = self._reshape_as_lower_compressed(predicted_flat)
+        teacher_in = self._reshape_as_lower_compressed(target.detach().reshape(-1, child_dim)[candidates])
+        t0 = torch.zeros(picked, device=predicted.device, dtype=student_in.dtype)
+        with torch.no_grad():
+            ids = target_ids.reshape(-1)[candidates]
+            cos_bank = F.normalize(predicted_flat.detach().float(), p=2, dim=-1) @ bank_codes.t()
+            empty = bank_ids[None, :] < 0
+            probs = torch.softmax(2 * torch.atanh(cos_bank.clamp(-1 + 1e-6, 1 - 1e-6)).masked_fill(empty, float("-inf")), dim=-1)
+            same = (bank_ids[None, :] == ids[:, None]) & (ids[:, None] >= 0)
+            p = (probs * same.to(probs.dtype)).sum(-1).clamp(0.0, 1.0)
+            right_pick = ((bank_ids[cos_bank.masked_fill(empty, -2.0).argmax(-1)] == ids) & (ids >= 0)).to(p.dtype)
+            teacher_sequence, teacher_real = lower.compressed_to_denoised(teacher_in, t0, self_cond=None)
+        with _frozen_parameters(lower):
+            student_sequence, student_real = lower.compressed_to_denoised(student_in, t0, self_cond=None)
+        weight = (p * multiplier).to(student_sequence.dtype)
+        content_weight = teacher_real * (teacher_real > 0.1).to(teacher_real.dtype)
+        metrics = {}
+        if lower.level == 0:
+            table = F.normalize(lower.previous_layer.weight.detach(), p=2, dim=-1)
+            teacher_ids = (F.normalize(teacher_sequence, p=2, dim=-1) @ table.t()).argmax(-1)
+            sequence, _ = calculate_token_loss(teacher_ids, student_sequence, content_weight, lower.previous_layer,
+                                               detach_table=True, sample_weight=weight)
+            with torch.no_grad():
+                student_ids = (F.normalize(student_sequence.detach(), p=2, dim=-1) @ table.t()).argmax(-1)
+                keep = teacher_real > 0.5
+                word = ((student_ids == teacher_ids) | ~keep).all(-1) & ((student_real.detach() > 0.5) == keep).all(-1)
+                hits = ((student_ids == teacher_ids) & keep).sum(-1).float()
+                for name, m in (("zero", ~is_noisy), ("noisy", is_noisy)):
+                    w_m = reading_weight * (m & keep.any(-1)).float()
+                    if float(w_m.sum()) > 0:
+                        metrics["metric_aux_" + name + "_child_word_acc_cut05"] = ((word.float() * w_m).sum() / w_m.sum()).detach()
+                        metrics["metric_aux_" + name + "_child_char_acc_cut05"] = (
+                            (hits * w_m).sum() / (keep.sum(-1).float() * w_m).sum().clamp_min(Config.EPS)).detach()
+        else:
+            if lower.k > 1:
+                student_sequence, teacher_sequence = lower.as_children(student_sequence), lower.as_children(teacher_sequence)
+                student_real, teacher_real = student_real[:, ::lower.k], teacher_real[:, ::lower.k]
+                content_weight = content_weight[:, ::lower.k]
+            sequence = self._interface_vocab_ce(lower, student_sequence, teacher_sequence, content_weight, weight)
+            with torch.no_grad():
+                cos = F.cosine_similarity(student_sequence.detach(), teacher_sequence, dim=-1)
+                for name, m in (("zero", ~is_noisy), ("noisy", is_noisy)):
+                    w_m = content_weight.float() * (reading_weight * m.float())[:, None]
+                    if float(w_m.sum()) > 0:
+                        metrics["metric_aux_" + name + "_child_cos"] = ((cos.float() * w_m).sum() / w_m.sum()).detach()
+        prob = student_real.clamp(Config.EPS, 1.0 - Config.EPS)
+        toward = teacher_real.clamp(Config.EPS, 1.0 - Config.EPS)
+        extent = (bce(prob, toward, reduction="none") - bce(toward, toward, reduction="none"))[:, 1:].mean(-1)
+        existence = (extent * weight).mean()
+        with torch.no_grad():
+            for name, m in (("zero", ~is_noisy), ("noisy", is_noisy)):
+                w_m = reading_weight * m.float()
+                if float(w_m.sum()) > 0:
+                    metrics["metric_aux_" + name + "_interface_p"] = ((p.float() * w_m).sum() / w_m.sum()).detach()
+                    metrics["metric_aux_" + name + "_interface_right_pick"] = ((right_pick.float() * w_m).sum() / w_m.sum()).detach()
+        return sequence, existence, torch.tensor(float(count), device=predicted.device), metrics
+
+    @torch._dynamo.disable(recursive=False)
+    def calculate_aux_decode_losses(
+        self,
+        clean_codes: torch.Tensor,
+        input_sequence: torch.Tensor,
+        all_sentence_bos_probs: torch.Tensor,
+        splitter_existence_share: torch.Tensor,
+        token_ids: Optional[torch.Tensor],
+        original_position: Optional[torch.Tensor],
+        window_ids: Optional[torch.Tensor],
+        bank: Optional[dict],
+        fake_negatives: Optional[torch.Tensor],
+        t_dirty: torch.Tensor,
+        previous_estimate: Optional[torch.Tensor],
+        sc_keep: Optional[torch.Tensor],
+    ) -> dict:
+        """Auxiliary decoder rows (Config.AUX_DECODE_SHARE): read a small neighbourhood of a code.
+
+        In use the decode never gets an exact code: the sampler's state is an imperfect estimate
+        plus the label's noise, and a child handed down is the parent's prediction. Measured at
+        205k: level 1 hands down the real word 0.97 from a unit's own code and 0.93 / 0.87 / 0.78
+        from a quarter / three eighths / half of the way toward the code of the same unit with one
+        letter of one child changed (3.2 degrees away), at labels 0, 0.05 and 0.10 alike, while
+        isotropic noise of that size costs nothing.
+
+        For a share of this forward's windows, drawn uniformly, the decode's base is the window's
+        true code moved toward the code of the same window with one item changed (one byte at level
+        0; above it one whole child, or one item inside one child: models/edit_negatives.py), by an
+        angle drawn uniformly up to the first point that is as near other content as the window's
+        own code (_aux_first_tie_base). Then the ordinary noise of the row's label, at every label
+        alike: half of the rows mirror the clean pass (label 0, no previous estimate), half the
+        dirty pass (that window's dirty label, its previous estimate and keep mask). The target is
+        the window's true children and extent, with the losses those passes use: the
+        reconstruction against the full reference pools and the existence loss; with
+        Config.AUX_DECODE_INTERFACE also, above level 0, the interface's parent term (what the
+        level below reads from the predicted children; _aux_interface_parent).
+
+        Decoder only: the base, the targets, the shares and the labels are detached, the level
+        below is frozen in the interface term, and no Compressor, Splitter or table gets a
+        gradient. Every row weighs what a row of the pass it mirrors weighs (sums over the rows
+        divided by the pass's full share mass or window count), so the terms scale with the share
+        and not with the batch. The terms are extras (models/zonkey.py, EXTRA_LOSS_PREFIXES): every
+        other term keeps its weight and loss/progress its definition. The rows draw from their own
+        random stream, so every other draw of the run is unchanged.
+        Returns the "aux_decode_*" loss terms and "metric_aux_*" readings ({} when off or when no
+        window can be edited)."""
+        share_cfg = float(self._level_setting("AUX_DECODE_SHARE", 0.0) or 0.0)
+        source = getattr(self, "_edit_source", None)
+        windows = clean_codes.shape[0]
+        if share_cfg <= 0.0 or source is None or window_ids is None or windows < 2:
+            return {}
+        k = self.k
+        out = {}
+        with self._aux_random_stream():
+            with torch.no_grad():
+                eligible = ((source.weights.sum(-1) > 0) & (window_ids >= 0)).nonzero(as_tuple=True)[0]
+                n_pairs = min(int(windows * share_cfg) // 2, int(eligible.numel()) // 2)
+                if n_pairs < 1:
+                    return {}
+                # Windows uniformly among those with an owned item; the item uniformly inside
+                # (local_edit_codes). The first half reads at label 0, the second at the dirty
+                # label; the two kinds of edit alternate in both halves, each from a random start.
+                rows = eligible[torch.randperm(eligible.numel(), device=eligible.device)[: 2 * n_pairs]]
+                drawn = rows.numel()
+                index = torch.arange(drawn, device=rows.device)
+                noisy = index >= n_pairs
+                start = torch.randint(0, 2, (2,), device=rows.device)
+                fine = (index + torch.where(noisy, start[1], start[0])) % 2 == 0
+                edit, ok = local_edit_codes(self, source, rows, fine)
+                codes = F.normalize(clean_codes.detach().reshape(windows, -1).float(), p=2, dim=-1)
+                pool = torch.cat([codes, F.normalize(self._drifting_queue.float(), p=2, dim=-1)], dim=0)
+                pool_ids = torch.cat([window_ids, self._drifting_queue_ids], dim=0)
+                base, move, tie, tie_edit, room, third = self._aux_first_tie_base(
+                    codes[rows], edit.float(), window_ids[rows], pool, pool_ids)
+                ok = ok & room
+                if int(ok.sum()) < 2:
+                    return {}
+                rows, noisy, fine, base = rows[ok], noisy[ok], fine[ok], base[ok]
+                move, tie, tie_edit, third = move[ok], tie[ok], tie_edit[ok], third[ok]
+                n = rows.numel()
+                t = torch.where(noisy, t_dirty.detach()[rows].to(clean_codes.dtype),
+                                torch.zeros(n, device=rows.device, dtype=clean_codes.dtype))
+                x = self.add_noise((base * self.upwards_norm).reshape(n, *clean_codes.shape[1:]).to(clean_codes.dtype), t)
+                self_cond, keep = None, None
+                if previous_estimate is not None:
+                    self_cond = previous_estimate.detach()[rows]
+                    keep = noisy if sc_keep is None else (sc_keep[rows] & noisy)
+                seq = input_sequence.detach()[rows]
+                label = self.bos_probs_to_inferred_real_position(all_sentence_bos_probs.detach()[rows])
+                share = splitter_existence_share.detach()[rows]
+                share_all = splitter_existence_share.detach()
+
+            # The decode: the only part with a gradient (this level's Decompressor and Denoiser).
+            denoised, is_real, layer_existence = self.compressed_to_denoised(
+                x, t, self_cond=self_cond, self_cond_keep=keep, return_layer_existence=True)
+
+            with torch.no_grad():
+                # Label 0 rows weigh like a clean row. Noisy rows keep the dirty pass's protection:
+                # (1 - t)^p and the identifiability of their own estimate, against the full pool.
+                gate_p = float(getattr(Config, "SEQUENCE_RECON_T_GATE_POWER", 0.0))
+                gate = torch.ones(n, device=x.device, dtype=denoised.dtype)
+                ident = torch.ones(n, device=x.device, dtype=denoised.dtype)
+                if bool(noisy.any()):
+                    if gate_p != 0.0:
+                        gate = torch.where(noisy, (1.0 - t.clamp(0.0, 1.0)).clamp(min=0.0) ** gate_p, gate)
+                    if bool(getattr(Config, "IDENTIFIABILITY_GATE", False)):
+                        estimate = self.compress(denoised.detach()[noisy], is_real.detach()[noisy])
+                        ident[noisy] = self._identifiability_rows(
+                            estimate, rows[noisy], clean_codes.detach(), window_ids).to(ident.dtype)
+                    gate = gate * ident
+                pass_weight = torch.where(
+                    noisy,
+                    torch.full_like(gate, float(Config.DIRTY_RECONSTRUCTION_WEIGHT[self.level])),
+                    torch.full_like(gate, float(Config.CLEAN_RECONSTRUCTION_WEIGHT[self.level])))
+
+            den_c, real_c, label_c, share_c = denoised, is_real, label, share
+            if k > 1:
+                den_c = self.as_children(denoised)
+                real_c, label_c, share_c = is_real[:, ::k], label[:, ::k], share[:, ::k]
+                share_all = share_all[:, ::k]
+            mass = share_all.sum() + Config.EPS
+            if self.level == 0:
+                rec, _ = calculate_token_loss(
+                    token_ids[rows], denoised, share, self.previous_layer,
+                    noise_level=t, regression_power=Config.REGRESSION_T_POWER,
+                    sample_weight=gate * pass_weight, detach_table=True)
+                reconstruction = rec * (share.sum() + Config.EPS) / mass
+                with torch.no_grad():
+                    table = F.normalize(self.previous_layer.weight.detach(), p=2, dim=-1)
+                    hit = ((F.normalize(denoised.detach(), p=2, dim=-1) @ table.t()).argmax(-1) == token_ids[rows]).to(share.dtype)
+                    for name, m in (("zero", ~noisy), ("noisy", noisy)):
+                        if bool(m.any()):
+                            out["metric_aux_" + name + "_token_accuracy"] = (
+                                (hit[m] * share[m]).sum() / share[m].sum().clamp_min(Config.EPS)).detach()
+            else:
+                with torch.no_grad():
+                    targets = self.as_children(input_sequence.detach())
+                    real_slot = targets.abs().sum(-1) > 0
+                    exists_all = self.bos_probs_to_inferred_real_position(all_sentence_bos_probs.detach())[:, ::k]
+                    exists_all = exists_all * real_slot.to(exists_all.dtype)
+                    pos_c = original_position
+                    if k > 1 and original_position is not None:
+                        pos_c = original_position[:, ::k].clone()
+                        pos_c[..., 1] = pos_c[..., 1] // k
+                extra_sim = None
+                if bank is not None and int(getattr(Config, "MINED_NEGATIVES_K", 0)) > 0:
+                    extra_sim = self._extra_negative_sims(
+                        den_c, share_c, {"bank": bank["codes"], "bank_ids": bank["ids"], "target_ids": bank["target_ids"][rows]})
+                ce, pos_cos = self._aux_child_ce(
+                    den_c, rows, targets, exists_all, slot_source_ids(pos_c), fake_negatives, extra_sim, t)
+                reconstruction = (ce * share_c * (gate * pass_weight).unsqueeze(1)).sum() / mass
+                with torch.no_grad():
+                    for name, m in (("zero", ~noisy), ("noisy", noisy)):
+                        if bool(m.any()):
+                            out["metric_aux_" + name + "_positive_cosine"] = (
+                                (pos_cos.detach()[m] * share_c[m]).sum() / share_c[m].sum().clamp_min(Config.EPS)).detach()
+                # Optional (Config.AUX_DECODE_INTERFACE): what the level below reads from the
+                # predicted children (the interface's parent term: the level below is frozen, the
+                # gradient reaches this level's decode only). A predicted child can be nearest its
+                # true code and still be read as other text. The rows' other terms do not change.
+                if_w = float(Config.INTERFACE_CONSISTENCY_WEIGHT[self.level])
+                if if_w > 0 and bank is not None and bool(getattr(Config, "AUX_DECODE_INTERFACE", False)):
+                    true_children = self.as_children(seq)
+                    real_rows = (true_children.abs().sum(-1) > 0).to(real_c.dtype)
+                    slot_weight = real_c.detach() * real_rows * gate.unsqueeze(1)
+                    if_sequence, if_existence, slots, if_metrics = self._aux_interface_parent(
+                        den_c, true_children, slot_weight, bank["codes"], bank["ids"], bank["target_ids"][rows], noisy)
+                    # Means over the rows' slots, each slot weighted once: scaled to the rows' part
+                    # of the level's children, as the ordinary interface term stands for all of them.
+                    part = slots / exists_all.sum().clamp_min(Config.EPS)
+                    out["aux_decode_interface_sequence_loss"] = if_sequence * part * if_w
+                    out["aux_decode_interface_existence_loss"] = if_existence * part * if_w
+                    out.update(if_metrics)
+            out["aux_decode_reconstruction_loss"] = reconstruction
+
+            # The extent, as _denoise_and_reconstruct scores it, over the level's window count.
+            entropy = bce(label_c, label_c, reduction="none")[:, 1:].mean(1)
+            exists_w = Config.EXISTS_WEIGHT[self.level]
+            out["aux_decode_bos_loss"] = (
+                (bce(real_c, label_c, reduction="none")[:, 1:].mean(1) - entropy).sum() / windows) * exists_w
+            if layer_existence is not None and self.exists_layer_weight > 0:
+                layer_c = [e[:, ::k] if k > 1 else e for e in layer_existence]
+                per_layer = torch.stack([bce(e, label_c, reduction="none")[:, 1:].mean(1) for e in layer_c]).mean(0)
+                out["aux_decode_layer_bos_loss"] = (
+                    ((per_layer - entropy).sum() / windows) * exists_w * self.exists_layer_weight)
+
+            with torch.no_grad():
+                to_deg = 180.0 / math.pi
+                out["metric_aux_rows"] = torch.tensor(float(n), device=x.device)
+                out["metric_aux_row_share"] = torch.tensor(float(n) / float(windows), device=x.device)
+                out["metric_aux_drawn_kept"] = torch.tensor(float(n) / float(drawn), device=x.device)
+                out["metric_aux_eligible_share"] = torch.tensor(float(eligible.numel()) / float(windows), device=x.device)
+                out["metric_aux_move_deg"] = (move.mean() * to_deg).detach()
+                out["metric_aux_first_tie_deg"] = (tie.mean() * to_deg).detach()
+                out["metric_aux_edit_deg"] = (2.0 * tie_edit.mean() * to_deg).detach()
+                out["metric_aux_tie_by_other_content"] = third.float().mean().detach()
+                if bool(noisy.any()):
+                    out["metric_aux_noisy_identifiable"] = ident[noisy].mean().detach()
+                    out["metric_aux_noisy_weight"] = gate[noisy].mean().detach()
+                # Coverage by label and, above level 0, by kind of edit (rows kept after the skips).
+                out["metric_aux_rows_zero"] = (~noisy).float().sum().detach()
+                out["metric_aux_rows_noisy"] = noisy.float().sum().detach()
+                if self.level > 0:
+                    for name, m in (("fine", fine), ("whole", ~fine)):
+                        out["metric_aux_rows_" + name] = m.float().sum().detach()
+                        if bool(m.any()):
+                            out["metric_aux_edit_deg_" + name] = (2.0 * tie_edit[m].mean() * to_deg).detach()
+        return out
+
     @torch._dynamo.disable(recursive=False)
     def _build_edit_bank(
         self,
@@ -2224,6 +2689,24 @@ class ZonkeyLayer(nn.Module):
             )
         else:
             self._edit_bank = None
+        # The auxiliary decoder rows edit this level's OWN windows (the top level's too), and a
+        # fine edit goes one level down: while they are on anywhere, every level keeps its source.
+        # No random draw here, and the negatives above are built exactly as without the rows.
+        self._edit_source = None
+        if self.training and not self.aux_rows_off and not mlm_only and _aux_decode_on():
+            self._edit_source = build_edit_source(
+                self,
+                all_sentence_vectors,
+                is_real_inferred,
+                all_p_exist_share,
+                all_bos_starts,
+                all_owned_end,
+                all_tokens,
+                child_ids,
+                original_position,
+                num_sentences_per_doc,
+                lower_source=getattr(self.previous_layer, "_edit_source", None) if self.level > 0 else None,
+            )
 
     @torch._dynamo.disable(recursive=False)
     def _gather_edit_bank(
@@ -3118,6 +3601,17 @@ class ZonkeyLayer(nn.Module):
         elif child_time_token is not None:
             terminal_interface_sequence_loss = terminal_interface_sequence_loss + child_time_token.sum() * 0.0
 
+        # Auxiliary decoder rows (Config.AUX_DECODE_SHARE; calculate_aux_decode_losses).
+        # Not in the sample prints' forward (aux_rows_off): nothing is learnt from it. The switch is
+        # explicit, not "is a gradient enabled": a level-wide gradient checkpoint runs the real
+        # forward without one first, and both of its passes must return the same terms.
+        aux_decode_losses = {}
+        if float(self._level_setting("AUX_DECODE_SHARE", 0.0) or 0.0) > 0 and not self.aux_rows_off:
+            aux_decode_losses = self.calculate_aux_decode_losses(
+                gate_codes, input_sequence, all_sentence_bos_probs, splitter_existence_share,
+                token_ids, original_position, window_ids, bank, fake_negatives,
+                t_dirty, recompressed if Config.USE_SELF_COND else None, sc_keep)
+
         # MLM robustness on the (near-clean) denoised reconstruction.
         denoised_mlm_loss = None
         if use_mlm:
@@ -3259,6 +3753,8 @@ class ZonkeyLayer(nn.Module):
                 losses["ar_reconstruction_loss"] = ar_rec_sequence * ar_rec_weight
                 losses["ar_existence_loss"] = ar_rec_existence * ar_rec_weight
             losses.update(ar_metrics)
+        # "aux_decode_*" terms: extras like the "ar_*" ones (models/zonkey.py, EXTRA_LOSS_PREFIXES).
+        losses.update(aux_decode_losses)
 
         # loss/progress (PlZonkey): the same sum as loss/total, with the terms whose difficulty
         # or weight rises as the model improves replaced by a fixed-task version, logged here as
