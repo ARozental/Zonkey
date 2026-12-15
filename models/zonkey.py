@@ -115,6 +115,9 @@ class PlZonkey(pl.LightningModule):
     def __init__(self, writer=None):
         super().__init__()
         self.automatic_optimization = False
+        # Microbatches since the last optimizer step (Config.GRAD_ACCUMULATION_STEPS). Not saved:
+        # a checkpoint holds no half-accumulated gradient, so a restored run starts a new cycle.
+        self._accumulated = 0
         self.model = Zonkey()
         self.model.compile()
         if getattr(Config, "COMPILE_TRANSFORMER_STACKS", False):
@@ -342,7 +345,7 @@ class PlZonkey(pl.LightningModule):
         checkpoint["wiki_lang"] = str(getattr(Config, "WIKI_LANG", "20231101.en"))
         # The document order and the position in it (several GPUs), so that a run restored from
         # this file continues the order instead of starting it again (scripts/run_trainer.py).
-        # A run on one device reads no seeded order: recorded as such (seed None).
+        # A loader without a seeded order (no sampler of ours): recorded as such (seed None).
         sampler = getattr(self, "_data_sampler", None)
         if getattr(self, "_trainer", None) is not None:
             progress = self.trainer.fit_loop.epoch_loop.batch_progress.current
@@ -823,7 +826,10 @@ class PlZonkey(pl.LightningModule):
         diag = diag_every > 0 and log_step % diag_every == 0
         for layer in self.model.layers:
             layer.diagnostics_this_step = diag
-            layer.aux_step = log_step          # the key of the auxiliary decoder rows' random stream
+            # The key of the auxiliary decoder rows' random stream: the step, and the microbatch
+            # inside it (the step is the same for every microbatch of an accumulation cycle).
+            layer.aux_step = log_step
+            layer.aux_micro = self._accumulated
 
         leveled_compressed, leveled_losses = self.model.forward(batch)
 
@@ -874,8 +880,8 @@ class PlZonkey(pl.LightningModule):
         for layer in self.model.layers:
             layer.push_clean_to_queue()
 
-        # Determine if we should step the optimizer (every N accumulation steps)
-        should_step = (batch_idx + 1) % Config.GRAD_ACCUMULATION_STEPS == 0
+        # The optimizer steps every GRAD_ACCUMULATION_STEPS microbatches (_accumulation_tick).
+        should_step = self._accumulation_tick()
 
         if should_step:
             self._average_gradients()          # several GPUs: the mean gradient over all of them
@@ -919,6 +925,18 @@ class PlZonkey(pl.LightningModule):
         # never occur in training or in real generation.
         self._print_samples(batch, _print_step)
         return None
+
+    def _accumulation_tick(self) -> bool:
+        """Counts this microbatch; True when the optimizer steps: every
+        Config.GRAD_ACCUMULATION_STEPS microbatches since its last step. Not Lightning's batch
+        index: a run restored at batch 9,772 with 8 microbatches per step would take its first
+        step after 4 of them (9,776 is a multiple of 8) with the loss still divided by 8, and
+        the gradients left over at the end of an epoch would join the next epoch's first step."""
+        self._accumulated += 1
+        if self._accumulated >= int(Config.GRAD_ACCUMULATION_STEPS):
+            self._accumulated = 0
+            return True
+        return False
 
     def _print_samples(self, batch, _print_step):
         if not self._is_rank_zero():      # several GPUs: the other ranks wait in the next step's all_reduce

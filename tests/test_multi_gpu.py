@@ -100,12 +100,14 @@ def test_gradients_are_the_mean_over_ranks():
         assert torch.allclose(g[r]["b"], torch.tensor([5.0, 10.0])), g[r]["b"]     # the unused one counts as zero
 
 
-def _train(tmp, params, resume=None, timeout=1500):
+def _train(tmp, params, resume=None, timeout=1500, env_extra=None):
     param_file = os.path.join(tmp, "params.json")
     json.dump(params, open(param_file, "w"))
     env = dict(os.environ, ZONKEY_CKPT_DIR=os.path.join(tmp, "ckpt"), ZONKEY_TB_DIR=os.path.join(tmp, "tb"), ZONKEY_NO_TB_SERVER="1")
-    for key in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT", "ZONKEY_RUN_ID", "ZONKEY_DATA_SEED"):
+    for key in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT", "ZONKEY_RUN_ID", "ZONKEY_DATA_SEED",
+                "ZONKEY_EXPECT_FIRST_BATCH", "ZONKEY_ALLOW_DATA_MISMATCH", "ZONKEY_NEW_DATA_ORDER"):
         env.pop(key, None)
+    env.update(env_extra or {})
     cmd = [sys.executable, os.path.abspath(__file__), "--worker", param_file] + ([resume] if resume else [])
     out = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
     return out.returncode, out.stdout + out.stderr
@@ -144,16 +146,62 @@ def test_two_processes_train_checkpoint_and_resume():
         assert len(spreads2) == 2 and max(spreads2) < 1e-5, (spreads2, log2[-3000:])   # steps 10 and 12
 
     # A checkpoint of a run on ONE device continues on two (e.g. a run moved to a larger machine).
+    # Its position names other documents there (steps of 3 documents, now of 6): the move has
+    # to be asked for, and then reads a new order.
     with tempfile.TemporaryDirectory() as tmp:
         single = dict(params, NUM_GPUS=1, MAX_STEPS=4)
         code, log = _train(tmp, single)
         assert code == 0 and not _spreads(log), log[-6000:]
+        assert "Data order: seed" in log, log[-3000:]                 # one device reads a seeded order too
         run = os.listdir(os.path.join(tmp, "ckpt"))[0]
-        code, log3 = _train(tmp, dict(params, MAX_STEPS=8), resume=os.path.join(tmp, "ckpt", run, "latest.ckpt"))
+        latest = os.path.join(tmp, "ckpt", run, "latest.ckpt")
+        code, refused = _train(tmp, dict(params, MAX_STEPS=8), resume=latest)
+        assert code != 0 and "ZONKEY_ALLOW_DATA_MISMATCH" in refused, refused[-3000:]
+        code, log3 = _train(tmp, dict(params, MAX_STEPS=8), resume=latest, env_extra={"ZONKEY_ALLOW_DATA_MISMATCH": "1"})
         assert code == 0, log3[-6000:]
         spreads3 = _spreads(log3)
         assert len(spreads3) == 2 and max(spreads3) < 1e-5, (spreads3, log3[-3000:])   # steps 6 and 8
     return spreads, spreads2
+
+
+def test_one_device_resume_reads_its_order_and_accumulates_whole_steps():
+    """One device, restored in the middle of an epoch: the seeded order continues at the
+    checkpoint's position, a wrong launch fingerprint is refused, and with gradient
+    accumulation every optimizer step holds GRAD_ACCUMULATION_STEPS microbatches, the first
+    one after the restore too (the restored batch index is odd here)."""
+    import torch
+    from data.wiki_chars import ShardedShuffleSampler
+    params = json.load(open(os.path.join(ROOT, "configs", "overhaul_l3_stacked_ar.json")))
+    params.update(TINY)
+    params.update(NUM_GPUS=1, MAX_STEPS=3, SAVE_LATEST_EVERY_N_STEPS=1, SAVE_EVERY_N_STEPS=100, PRINT_EVERY_N_STEPS=1000,
+                  GRAD_ACCUMULATION_STEPS=1, AUX_DECODE_SHARE=[0.5, 0.5, 0.5])
+    with tempfile.TemporaryDirectory() as tmp:
+        code, log = _train(tmp, params)
+        assert code == 0, log[-6000:]
+        run = os.listdir(os.path.join(tmp, "ckpt"))[0]
+        latest = os.path.join(tmp, "ckpt", run, "latest.ckpt")
+        ck = torch.load(latest, map_location="cpu", weights_only=False)
+        state = ck["data_state"]
+        progress = ck["loops"]["fit_loop"]["epoch_loop.batch_progress"]["current"]
+        assert int(ck["global_step"]) == 3 and progress["processed"] == 3
+        assert state["seed"] is not None and state["global_batch"] == 3 and state["consumed_batches"] == 3
+        first = ShardedShuffleSampler(state["num_documents"], 1, 0, 3, state["seed"], start_epoch=state["epoch"],
+                                      start_batch=3).first_step_fingerprint()
+        again = dict(params, MAX_STEPS=5, GRAD_ACCUMULATION_STEPS=2)
+        # a launch check that names other documents is refused on one device as on eight
+        code, refused = _train(tmp, again, resume=latest, env_extra={"ZONKEY_EXPECT_FIRST_BATCH": "0123456789abcdef"})
+        assert code != 0 and "ZONKEY_EXPECT_FIRST_BATCH" in refused, refused[-3000:]
+        code, log2 = _train(tmp, again, resume=latest, env_extra={"ZONKEY_EXPECT_FIRST_BATCH": "3:" + first})
+        assert code == 0, log2[-6000:]
+        assert f"the first step reads documents {first}" in log2, log2[-3000:]
+        new = [r for r in sorted(os.listdir(os.path.join(tmp, "ckpt")))
+               if r != run and os.path.exists(os.path.join(tmp, "ckpt", r, "latest.ckpt"))]
+        assert len(new) == 1, new                                     # the refused start wrote nothing
+        ck2 = torch.load(os.path.join(tmp, "ckpt", new[0], "latest.ckpt"), map_location="cpu", weights_only=False)
+        processed = ck2["loops"]["fit_loop"]["epoch_loop.batch_progress"]["current"]["processed"]
+        # two optimizer steps of two microbatches each: 3 + 4 (stepping on the batch index it was 3 + 3)
+        assert int(ck2["global_step"]) == 5 and processed == 7, (ck2["global_step"], processed)
+        assert ck2["data_state"]["consumed_batches"] == 7 and ck2["data_state"]["seed"] == state["seed"]
 
 
 if __name__ == "__main__":
@@ -167,3 +215,5 @@ if __name__ == "__main__":
         spreads, spreads2 = test_two_processes_train_checkpoint_and_resume()
         print("ok (largest parameter difference between two ranks at steps 2-8: %s; after the resume: %s)"
               % (", ".join("%.1e" % x for x in spreads), ", ".join("%.1e" % x for x in spreads2)))
+        test_one_device_resume_reads_its_order_and_accumulates_whole_steps()
+        print("ok (one device: seeded order continued, wrong launch fingerprint refused, whole accumulation steps after a restore)")

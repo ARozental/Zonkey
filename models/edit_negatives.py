@@ -184,7 +184,9 @@ def build_edit_source(
         pos = pos.clamp(0, child_ids.shape[1] - 1)
         ids = child_ids[doc, pos] // k
         owned &= in_range & (ids >= 0)
-        child_rows = lower_source.row_at[doc, pos // k]
+        # A slot outside the packed range of the level below names no window of it (the clamped
+        # position would name another child's).
+        child_rows = lower_source.row_at[doc, pos // k].masked_fill(~in_range, -1)
         owned &= child_rows >= 0
 
     # Binary eligibility also makes the donor pool uniform over occurrences.

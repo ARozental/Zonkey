@@ -121,10 +121,10 @@ def test_position_and_seed_from_a_checkpoint():
         del os.environ["ZONKEY_NEW_DATA_ORDER"]
     seed, epoch, batch, note = resume_data_position(CHECKPOINT_200K, N, WORLD * BATCH, SEED)
     assert (seed, epoch, batch) == (SEED, 4, 9772)
-    # a run on one device records that it read no seeded order: moved to several, a new one starts
+    # a checkpoint that records a run without a seeded order: a new one starts
     single = dict(CHECKPOINT_200K, data_state={"seed": None, "epoch": 4, "consumed_batches": 9772})
     seed, epoch, batch, note = resume_data_position(single, N, WORLD * BATCH, None)
-    assert (seed, epoch, batch) == (None, 4, 9772) and "one device" in note
+    assert (seed, epoch, batch) == (None, 4, 9772) and "no seeded order" in note
     # a checkpoint written by this code records the order: the seed comes back without the environment
     state = _samplers(start_epoch=4, start_batch=9772)[0].state(epoch=4, consumed_batches=14772)
     assert state["batches_per_epoch"] == PER_EPOCH and state["global_batch"] == WORLD * BATCH
@@ -162,6 +162,33 @@ def test_position_and_seed_from_a_checkpoint():
     done = {"epoch": 4, "loops": {"fit_loop": {"epoch_loop.batch_progress": {"current": {"processed": PER_EPOCH}}}}}
     assert resume_data_position(done, N, WORLD * BATCH, SEED)[1:3] == (5, 0)
     print("position = Lightning's epoch and processed count; seed = environment, else the checkpoint's")
+
+
+def test_one_device_reads_the_same_kind_of_order():
+    """One device is a world of one rank: a seeded order, a position, a fingerprint, as on eight."""
+    one = ShardedShuffleSampler(N, 1, 0, BATCH, SEED, start_epoch=4, start_batch=9772)
+    assert one.global_batch == BATCH and one.batches_per_epoch == N // BATCH and len(one) == (N // BATCH) * BATCH
+    generator = torch.Generator()
+    generator.manual_seed(SEED + 4)
+    order = torch.randperm(N, generator=generator)
+    documents = list(iter(one))
+    assert documents[:BATCH] == order[9772 * BATCH: 9773 * BATCH].tolist()
+    assert len(documents) == (N // BATCH - 9772) * BATCH
+    assert one.first_step_fingerprint() == _fingerprint(documents[:BATCH])
+    assert check_expected_first_batch(one.first_step_fingerprint(), 200000, expected="200000:" + one.first_step_fingerprint()) is None
+    # its checkpoints record the order, and a run of another size is told that the position
+    # names other documents instead of being given a new order silently
+    state = one.state(epoch=4, consumed_batches=9780)
+    assert state["global_batch"] == BATCH and state["seed"] == SEED
+    recorded = {"epoch": 4, "data_state": state,
+                "loops": {"fit_loop": {"epoch_loop.batch_progress": {"current": {"processed": 9780}}}}}
+    assert resume_data_position(recorded, N, BATCH, None)[:3] == (SEED, 4, 9780)
+    try:
+        resume_data_position(recorded, N, WORLD * BATCH, None)
+        raise AssertionError("a run of another size must be refused")
+    except RuntimeError:
+        pass
+    print("one device: the same seeded order, position, fingerprint and record as several")
 
 
 def test_launch_check_names_its_step():

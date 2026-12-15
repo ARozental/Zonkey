@@ -259,7 +259,8 @@ def check_expected_first_batch(first: str, restored_step: int, where: str = "", 
 
 
 class ShardedShuffleSampler(torch.utils.data.Sampler):
-    """Several GPUs (Config.NUM_GPUS): every rank builds the SAME shuffled order of all documents
+    """The training order, for one device or several (Config.NUM_GPUS; one device is a world of
+    one rank): every rank builds the SAME shuffled order of all documents
     (from the seed and the epoch) and takes every world_size-th one, so the documents of a step
     are disjoint between the GPUs and an epoch reads the data once. The order is cut to a whole
     number of batches per rank: the ranks meet in every step to average their gradients, so they
@@ -332,8 +333,8 @@ def resume_data_position(checkpoint: dict, num_documents: int, global_batch: int
     recorded geometry or documents (identity) differ from this run's (ZONKEY_ALLOW_DATA_MISMATCH=1
     continues anyway), and a checkpoint without any record (written before the order was
     recorded) when no seed is given (ZONKEY_NEW_DATA_ORDER=1 starts a new order on purpose; the
-    seed is then None). A checkpoint of a run on one device records that it read no seeded order:
-    a new order starts. A new order still skips the batches Lightning has counted, so the epoch
+    seed is then None). A checkpoint that records a run without a seeded order (seed None)
+    starts a new one. A new order still skips the batches Lightning has counted, so the epoch
     ends where its counters say."""
     batches_per_epoch = int(num_documents) // int(global_batch)
     epoch = int(checkpoint.get("epoch", 0) or 0)
@@ -368,8 +369,8 @@ def resume_data_position(checkpoint: dict, num_documents: int, global_batch: int
     if seed is None and recorded is not None:
         seed, note = recorded, "seed from the checkpoint"
     elif seed is None and saved is not None:
-        # written by a run on one device, which reads no seeded order: there is none to continue
-        note = "the checkpoint's run read no seeded order (one device): a new document order starts"
+        # recorded by a run that read no seeded order: there is none to continue
+        note = "the checkpoint's run read no seeded order: a new document order starts"
     elif seed is None:
         if os.environ.get("ZONKEY_NEW_DATA_ORDER") != "1":
             raise RuntimeError(
@@ -390,14 +391,16 @@ def create_dataloader(
     max_doc_length: int | None = None,
     world_size: int = 1,
     rank: int = 0,
-    seed: int | None = 0,
+    seed: int | None = None,
     start_epoch: int = 0,
     start_batch: int = 0,
     resume: dict | None = None,
 ) -> torch.utils.data.DataLoader:
-    # seed (several GPUs): the document order; None draws one. resume: the trainer state of the
-    # checkpoint this run restores (its "epoch", "loops", "global_step" and "data_state" entries):
-    # the order then continues at the checkpoint's position (resume_data_position).
+    # seed: the document order of a shuffled loader, on one device as on several; None draws one.
+    # resume: the trainer state of the checkpoint this run restores (its "epoch", "loops",
+    # "global_step" and "data_state" entries): the order then continues at the checkpoint's
+    # position (resume_data_position). A loader that keeps the dataset's order (shuffle False)
+    # has neither, and refuses a request for them instead of ignoring it.
     dataset = WikipediaCharsDataset(max_examples=max_examples, max_doc_length=max_doc_length)
     unit = "UTF-8 bytes" if dataset.encoding != "latin1" else "characters"
     mode_desc = (
@@ -412,7 +415,11 @@ def create_dataloader(
 
     collate_fn = partial(collate_char)
     sampler = None
-    if world_size > 1:
+    if not shuffle:
+        if resume is not None or (os.environ.get("ZONKEY_EXPECT_FIRST_BATCH") or "").strip():
+            raise RuntimeError("A loader that keeps the dataset's order (shuffle False) has no seeded order: it cannot "
+                               "continue a checkpoint's position or be checked against ZONKEY_EXPECT_FIRST_BATCH.")
+    else:
         # What the documents are, recorded with the order in every checkpoint and compared on resume.
         identity = {"wiki_lang": str(getattr(Config, "WIKI_LANG", "20231101.en")), "encoding": dataset.encoding,
                     "max_doc_length": dataset.max_doc_length, "chunk_long_docs": dataset.chunk_long_docs,
@@ -432,7 +439,7 @@ def create_dataloader(
         # (check_expected_first_batch).
         first = sampler.first_step_fingerprint()
         if rank == 0:
-            print(f"Data order: seed {seed} ({note or 'new run'}), epoch {start_epoch}, global batch {start_batch} of "
+            print(f"Data order: seed {seed} ({note or 'new order'}), epoch {start_epoch}, global batch {start_batch} of "
                   f"{sampler.batches_per_epoch} ({sampler.batches_per_epoch - start_batch} remain in this epoch); "
                   f"the first step reads documents {first}")
         other_step = check_expected_first_batch(first, int((resume or {}).get("global_step") or 0),
@@ -443,7 +450,7 @@ def create_dataloader(
     return torch.utils.data.DataLoader(
         dataset,
         batch_size=batch_size,
-        shuffle=shuffle if sampler is None else False,
+        shuffle=False,                 # a shuffled loader reads the sampler's seeded order
         sampler=sampler,
         # A training pass ends in a whole batch: one GPU used to end each pass with the remainder
         # (6,087,423 articles in batches of 30: a batch of 3, a full optimizer step on 3 documents).

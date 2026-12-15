@@ -318,11 +318,12 @@ class ZonkeyLayer(nn.Module):
         # A frozen level only encodes (no losses, no gradient); see forward.
         self.frozen = False
         # The auxiliary decoder rows (Config.AUX_DECODE_SHARE): this forward's windows as a place to
-        # make local edits (_build_edit_bank), and the step their random stream is keyed by
-        # (PlZonkey.training_step sets it; a forward outside the trainer counts its own calls).
+        # make local edits (_build_edit_bank), and what their random stream is keyed by: the step
+        # and the microbatch inside it (PlZonkey.training_step sets both before every forward; a
+        # forward whose caller sets none, a test or the calibration, draws from one fixed stream).
         self._edit_source = None
         self.aux_step = None
-        self._aux_calls = 0
+        self.aux_micro = 0
         # Set around a forward nothing is learnt from (the sample prints): no rows, no work, no draws.
         self.aux_rows_off = False
 
@@ -2210,20 +2211,23 @@ class ZonkeyLayer(nn.Module):
     @contextlib.contextmanager
     def _aux_random_stream(self):
         """The auxiliary decoder rows draw from a random stream of their own, keyed by the seed,
-        the level, the rank and the training step: a restored run draws what the uninterrupted
+        the level, the rank, the training step and the microbatch inside the step (gradient
+        accumulation: each microbatch its own draws): a restored run draws what the uninterrupted
         one would. The main stream (CPU and this rank's GPU) is put back exactly as it was, so a
-        run with the rows on makes every other draw as a run without them does."""
+        run with the rows on makes every other draw as a run without them does.
+
+        The key is read here and nowhere counted: a level-wide gradient checkpoint
+        (GRADIENT_CHECKPOINT_SCOPE "all" / "levels") runs this forward a second time in the
+        backward pass, and both runs must draw the same rows. It is whatever the caller set
+        before the forward, unchanged until the backward is done."""
         device = self.null_self_cond.device
         on_cuda = device.type == "cuda"
         main_cpu = torch.get_rng_state()
         main_cuda = torch.cuda.get_rng_state(device) if on_cuda else None
-        step = self.aux_step
-        if step is None:
-            step = self._aux_calls
-            self._aux_calls += 1
+        step = 0 if self.aux_step is None else int(self.aux_step)
         rank = int(os.environ.get("LOCAL_RANK", "0") or 0)
-        key = (int(getattr(Config, "AUX_DECODE_SEED", 0) or 0) * 2654435761 + int(step) * 1000003
-               + (self.level + 1) * 7919 + rank * 104729) % (2 ** 63 - 1)
+        key = (int(getattr(Config, "AUX_DECODE_SEED", 0) or 0) * 2654435761 + step * 1000003
+               + int(self.aux_micro) * 15485863 + (self.level + 1) * 7919 + rank * 104729) % (2 ** 63 - 1)
         try:
             torch.manual_seed(key)
             yield

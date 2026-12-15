@@ -454,10 +454,13 @@ def test_interface_term_budget_keeps_the_expected_loss_for_children_of_different
     print("interface parent term, level 2 (reads through level 1): the same")
 
 
-def _model_and_batch(share, edits, interface=False):
+def _model_and_batch(share, edits, interface=False, scope=None):
     from test_parent_time_token import _batch, _small_l3_config
     from models.zonkey import Zonkey
     _small_l3_config()
+    Config.USE_GRADIENT_CHECKPOINTING = scope is not None         # read when the model is built
+    if scope is not None:
+        Config.GRADIENT_CHECKPOINT_SCOPE = scope
     Config.PARENT_TIME_TOKEN = False
     Config.TERMINAL_INTERFACE_WEIGHT = [0., 1., 1.]
     Config.TERMINAL_LOWER_SHARE_WEIGHT = True
@@ -602,6 +605,97 @@ def test_no_rows_in_the_sample_prints_and_draws_keyed_by_the_step():
     finally:
         _restore(saved)
     print("rows: none in the sample prints' forward; their draws are a function of the step")
+
+
+def test_gradients_are_the_same_under_every_gradient_checkpoint_scope():
+    """A level-wide gradient checkpoint runs the level's forward again in the backward pass. The
+    rows' draws must be the same in both runs, also when no caller sets a step (a counter that
+    advanced per call gave a CheckpointError, or a wrong gradient when the shapes happened to
+    match). Same weights, batch and seed: the same loss and the same gradient in every scope."""
+    from test_parent_time_token import _keep, _restore
+    from models.zonkey import aggregate_leveled_losses
+    saved = _keep()
+    try:
+        results = {}
+        for scope in (None, "stack_layers", "passes", "levels", "all"):
+            model, batch = _model_and_batch([0.5, 0.5, 0.5], True, True, scope=scope)
+            assert all(layer.aux_step is None for layer in model.layers)      # nobody set a step
+            torch.manual_seed(1)
+            _, losses = model(batch)
+            assert all("aux_decode_reconstruction_loss" in level for level in losses)
+            total, _ = aggregate_leveled_losses(losses)
+            model.zero_grad()
+            total.backward()
+            results[scope] = (float(total), {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None})
+        loss, grads = results[None]
+        norm = math.sqrt(sum(float(g.double().pow(2).sum()) for g in grads.values()))
+        for scope in ("stack_layers", "passes", "levels", "all"):
+            other_loss, other = results[scope]
+            assert abs(other_loss - loss) < 1e-5 * abs(loss), (scope, other_loss, loss)
+            assert set(other) == set(grads), scope
+            delta = math.sqrt(sum(float((other[n].double() - grads[n].double()).pow(2).sum()) for n in grads))
+            assert delta < 1e-4 * norm, (scope, delta / norm)
+    finally:
+        _restore(saved)
+    print("gradient checkpoint scopes none / stack_layers / passes / levels / all: the same loss and the same gradient with the rows on")
+
+
+def test_draws_are_keyed_by_the_microbatch_too():
+    """Gradient accumulation: the microbatches of one optimizer step share the step, so the key
+    also holds the microbatch; each draws its own rows, and the same (step, microbatch) draws
+    the same again. The optimizer steps every GRAD_ACCUMULATION_STEPS microbatches since its
+    last step, whatever the batch index is."""
+    import types
+    from test_parent_time_token import _keep, _restore
+    from models.zonkey import PlZonkey
+    saved = _keep()
+    try:
+        model, batch = _model_and_batch([0.5, 0.5, 0.5], True)
+
+        def moves(step, micro):
+            for layer in model.layers:
+                layer.aux_step, layer.aux_micro = step, micro
+            torch.manual_seed(5)
+            _, losses = model(batch)
+            return [float(level["metric_aux_move_deg"]) for level in losses]
+
+        first = moves(200001, 0)
+        assert moves(200001, 0) == first
+        assert moves(200001, 1) != first and moves(200001, 7) != moves(200001, 1)
+        assert moves(200002, 0) != moves(200001, 1)
+        # the cycle: 8 microbatches per step from wherever the run starts
+        Config.GRAD_ACCUMULATION_STEPS = 8
+        holder = types.SimpleNamespace(_accumulated=0)
+        ticks = [PlZonkey._accumulation_tick(holder) for _ in range(20)]
+        assert [i + 1 for i, t in enumerate(ticks) if t] == [8, 16] and holder._accumulated == 4
+        Config.GRAD_ACCUMULATION_STEPS = 1
+        holder = types.SimpleNamespace(_accumulated=0)
+        assert all(PlZonkey._accumulation_tick(holder) for _ in range(5)) and holder._accumulated == 0
+        import inspect
+        source = inspect.getsource(PlZonkey.training_step)
+        assert "_accumulation_tick()" in source and "layer.aux_micro = self._accumulated" in source
+        assert "batch_idx + 1" not in source
+    finally:
+        _restore(saved)
+    print("rows: their own draws in every microbatch of a step; the optimizer steps on whole cycles")
+
+
+def test_a_slot_outside_the_level_below_names_no_window():
+    """build_edit_source: a child position outside the packed range of the level below gets no
+    window (-1), not the window of the last child in range."""
+    import types
+    from models.edit_negatives import _Source, build_edit_source
+    windows = torch.randn(2, 4, 8)
+    row_at = torch.tensor([[0, 1, 2, 3, 4, 5, -1, -1]])
+    lower = _Source(torch.zeros(6, 3, 4), torch.ones(6, 3), torch.ones(6, 3), torch.zeros(6, 3, dtype=torch.long), None, None, row_at, None)
+    position = torch.tensor([[[0, 0], [0, 1], [0, 2], [0, 3]], [[0, 4], [0, 5], [0, 6], [0, 7]]])
+    child_ids = torch.arange(10, 16)[None, :]                       # six children in the buffer: positions 6 and 7 are outside
+    source = build_edit_source(types.SimpleNamespace(level=1, k=1), windows, torch.ones(2, 4), torch.ones(2, 4),
+                               torch.zeros(2, dtype=torch.long), torch.full((2,), 4), None, child_ids, position,
+                               torch.tensor([2]), lower_source=lower)
+    assert source.child_rows.tolist() == [[0, 1, 2, 3], [4, 5, -1, -1]]
+    assert source.weights.tolist() == [[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0]]
+    print("edit source: a slot outside the level below's range names no window")
 
 
 def test_backward_and_a_second_step_with_the_rows_on():
