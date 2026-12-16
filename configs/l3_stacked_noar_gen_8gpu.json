@@ -217,7 +217,7 @@
         true,
         true
     ],
-    "ONE_LEVEL_GRADIENTS": true,
+    "ONE_LEVEL_GRADIENTS": false,
     "PARALLEL_DRAFT": true,
     "DECOMPRESSOR_ENCODER": true,
     "DECOMPRESSOR_QUERIES_APART": true,
