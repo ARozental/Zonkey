@@ -105,6 +105,46 @@ def _frozen_parameters(module: nn.Module):
             p.requires_grad_(True)
 
 
+class _FrozenCompressFn(torch.autograd.Function):
+    """Differentiate layer.compress(denoised, existence) into (denoised, existence) only without
+    mutating parameter requires_grad or _LAYER_CHECKPOINT_OFF (which breaks compiled stack
+    checkpointing) and without saving compress()'s intermediate activations during forward."""
+
+    @staticmethod
+    def forward(ctx, denoised: torch.Tensor, existence: torch.Tensor, layer: "ZonkeyLayer"):
+        ctx.layer = layer
+        ctx.cpu_rng = torch.get_rng_state()
+        ctx.cuda_rng = torch.cuda.get_rng_state(denoised.device) if denoised.is_cuda else None
+        ctx.save_for_backward(denoised.detach(), existence.detach())
+        with torch.no_grad():
+            return layer.compress(denoised.detach(), existence.detach())
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        denoised, existence = ctx.saved_tensors
+        need_den = bool(ctx.needs_input_grad[0])
+        need_ex = bool(ctx.needs_input_grad[1])
+        if not (need_den or need_ex):
+            return None, None, None
+        devices = [denoised.device] if denoised.is_cuda else []
+        with torch.random.fork_rng(devices=devices), torch.enable_grad():
+            torch.set_rng_state(ctx.cpu_rng)
+            if ctx.cuda_rng is not None:
+                torch.cuda.set_rng_state(ctx.cuda_rng, denoised.device)
+            den_leaf = denoised.detach().requires_grad_(need_den)
+            ex_leaf = existence.detach().requires_grad_(need_ex)
+            est = ctx.layer.compress(den_leaf, ex_leaf)
+            inputs = []
+            if need_den:
+                inputs.append(den_leaf)
+            if need_ex:
+                inputs.append(ex_leaf)
+            grads = list(torch.autograd.grad(est, inputs, grad_outputs=grad_output, allow_unused=True))
+        g_den = grads.pop(0) if need_den else None
+        g_ex = grads.pop(0) if need_ex else None
+        return g_den, g_ex, None
+
+
 class ResidualConv1d(nn.Module):
     def __init__(self, d_model, kernel_size=3, left_only=False):
         super().__init__()
@@ -614,10 +654,7 @@ class ZonkeyLayer(nn.Module):
         return compressed_flat.view(batch_size, Config.COMPRESSION_VECTORS[self.level], -1)
 
     def _recompress_dirty_estimate(self, denoised, existence):
-        # Freeze for this call only. compress also uses the CLS parameter and
-        # optional local feature extractor outside self.compressor.
-        with _frozen_parameters(self):
-            return self.compress(denoised, existence)
+        return _FrozenCompressFn.apply(denoised, existence, self)
 
     @torch._dynamo.disable(recursive=False)
     def _dirty_estimate(self, clean_compressed, t_mid):
@@ -627,11 +664,6 @@ class ZonkeyLayer(nn.Module):
             mid, _, real = self.denoise_and_reconstruct(clean_compressed.detach(), noise_level=t_mid)
             if not through:
                 estimate = self.compress(mid, real)
-            elif _transformer._checkpoint_layers():
-                # A temporary freeze disables per-layer checkpoints. Replay
-                # the whole recompression under the same freeze instead.
-                estimate = torch.utils.checkpoint.checkpoint(
-                    self._recompress_dirty_estimate, mid, real, use_reentrant=False)
             else:
                 estimate = self._recompress_dirty_estimate(mid, real)
         # The path loss uses mid as a reference. Only estimate carries feedback.

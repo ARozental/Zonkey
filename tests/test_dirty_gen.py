@@ -640,6 +640,40 @@ def test_dirty_estimate_gradients_and_frozen_recompression():
         _restore(saved)
 
 
+def test_dirty_recompression_survives_a_change_in_saved_tensors():
+    """Two equivalent compiled compressor graphs can save different tensors for backward."""
+    from models.zonkey import Zonkey
+    saved = _keep()
+    try:
+        _small_l3_config()
+        Config.DIRTY_BACKPROP_THROUGH_ESTIMATE = True
+        Config.USE_GRADIENT_CHECKPOINTING = True
+        Config.GRADIENT_CHECKPOINT_SCOPE = "stack_layers"
+        Config.DROPOUT = 0.0
+        torch.manual_seed(17)
+        layer = Zonkey().train().layers[2]
+        length = Config.MAX_SEQ_LENGTHS[2]
+        mid = torch.randn(7, length, Config.D_MODEL[2], requires_grad=True)
+        real = torch.rand(7, length, requires_grad=True)
+        compress = layer.compress
+        reference = compress(mid, real)
+        direction = torch.randn_like(reference)
+        expected = torch.autograd.grad(reference, (mid, real), direction)
+
+        # Isolate recompression and simulate the rank 7 failure without a GPU.
+        # Multiplying by a scalar one saves an extra tensor in the second graph.
+        layer.denoise_and_reconstruct = lambda *args, **kwargs: (mid, None, real)
+        _, estimate = layer._dirty_estimate(reference.detach(), torch.zeros(7))
+        layer.compress = lambda x, p: compress(x * x.new_ones(()), p)
+        estimate.backward(direction)
+        torch.testing.assert_close(estimate, reference)
+        torch.testing.assert_close(mid.grad, expected[0])
+        torch.testing.assert_close(real.grad, expected[1])
+        assert all(p.grad is None for p in layer.parameters())
+    finally:
+        _restore(saved)
+
+
 def test_dirty_estimate_center_and_self_condition_independent():
     from models.zonkey import Zonkey
     saved = _keep()
@@ -683,5 +717,6 @@ if __name__ == "__main__":
     test_hybrid_sample_ode_below_t()
     test_dirty_edit_negatives_wiring_and_isolation()
     test_dirty_estimate_gradients_and_frozen_recompression()
+    test_dirty_recompression_survives_a_change_in_saved_tensors()
     test_dirty_estimate_center_and_self_condition_independent()
     print("ALL DIRTY-GEN TESTS PASSED")
