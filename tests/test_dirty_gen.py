@@ -123,8 +123,8 @@ def test_fork_config_changes_only_intended_keys():
     }, added
     assert changed == {
         "ONE_LEVEL_GRADIENTS": (True, False),
-        "LEARNING_RATE": (0.0001, 2.5e-05),
-        "MUON_LR": (0.0015, 0.000375),
+        "LEARNING_RATE": (0.0001, 2.5e-06),
+        "MUON_LR": (0.0015, 3.75e-05),
         "WARMUP_STEPS": (1500, 3000),
         "RESUME_WARMUP_STEPS": (500, 1000),
         "LR_DECAY_STEPS": (125000, 200000),
@@ -171,8 +171,8 @@ def test_l2_2gpu_baseline_config_matches_l3_slice():
             diffs[k] = (v3, v2)
     assert diffs == {
         "ONE_LEVEL_GRADIENTS": (False, True),
-        "LEARNING_RATE": (2.5e-05, 0.0001),
-        "MUON_LR": (0.000375, 0.0015),
+        "LEARNING_RATE": (2.5e-06, 0.0001),
+        "MUON_LR": (3.75e-05, 0.0015),
         "WARMUP_STEPS": (3000, 1500),
         "RESUME_WARMUP_STEPS": (1000, 500),
         "AGENT_LEVELS": (3, 2),
