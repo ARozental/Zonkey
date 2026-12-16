@@ -101,7 +101,7 @@ def test_fork_config_changes_only_intended_keys():
         "EMA_DECAY": 0.995,
         "T_FM_EXPONENT": 1.0,
         "DIRTY_FLOW_GATE": True,
-        "DIRTY_BACKPROP_THROUGH_ESTIMATE": True,
+        "DIRTY_BACKPROP_THROUGH_ESTIMATE": False,
         "CHECKPOINT_TRANSIENT_COMPRESSOR": False,
         "SAMPLE_METRIC_ALL_RANKS": True,
         "FLOW_FREEZE_COMPRESSOR": True,
@@ -122,11 +122,8 @@ def test_fork_config_changes_only_intended_keys():
         "AUX_DECODE_INTERFACE": True,
     }, added
     assert changed == {
-        "ONE_LEVEL_GRADIENTS": (True, False),
-        "LEARNING_RATE": (0.0001, 2.5e-06),
-        "MUON_LR": (0.0015, 3.75e-05),
-        "WARMUP_STEPS": (1500, 3000),
-        "RESUME_WARMUP_STEPS": (500, 1000),
+        "LEARNING_RATE": (0.0001, 1e-05),
+        "MUON_LR": (0.0015, 0.00015),
         "LR_DECAY_STEPS": (125000, 200000),
         "MAX_STEPS": (200000, 300000),
         "COMPRESSION_PENALTY": ([0.5, 0.5, 0.4], [0.5, 0.4, 0.4]),
@@ -170,11 +167,8 @@ def test_l2_2gpu_baseline_config_matches_l3_slice():
         elif v2 != v3:
             diffs[k] = (v3, v2)
     assert diffs == {
-        "ONE_LEVEL_GRADIENTS": (False, True),
-        "LEARNING_RATE": (2.5e-06, 0.0001),
-        "MUON_LR": (3.75e-05, 0.0015),
-        "WARMUP_STEPS": (3000, 1500),
-        "RESUME_WARMUP_STEPS": (1000, 500),
+        "LEARNING_RATE": (1e-05, 0.0001),
+        "MUON_LR": (0.00015, 0.0015),
         "AGENT_LEVELS": (3, 2),
         "NUM_GPUS": (8, 2),
         "LR_DECAY_STEPS": (200000, 60000),
