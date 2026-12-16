@@ -959,7 +959,8 @@ class Transformer(nn.Module):
 
     def encode(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None,
                causal: bool = False, isolated_prefix: int = 0,
-               existence_fn: Optional[Callable] = None, existence_args: tuple = (), queries_apart: bool = False):
+               existence_fn: Optional[Callable] = None, existence_args: tuple = (), queries_apart: bool = False,
+               checkpoint_layers: bool = True):
         """
         Encode method - matches TransformerEncoder behavior exactly.
         
@@ -978,7 +979,7 @@ class Transformer(nn.Module):
         layer_existence = None
         with _stack_precision():
             if noise_level is None and existence_fn is None and not isolated_prefix:
-                ckpt = _checkpoint_layers()
+                ckpt = checkpoint_layers and _checkpoint_layers()
                 for i, layer in enumerate(self.layers):
                     if ckpt:
                         existence_probs, x = torch.utils.checkpoint.checkpoint(
@@ -986,7 +987,7 @@ class Transformer(nn.Module):
                     else:
                         existence_probs, x = layer.encode(x, existence_probs, is_linear=is_linear, causal=causal)
             elif noise_level is None:
-                ckpt = _checkpoint_layers()
+                ckpt = checkpoint_layers and _checkpoint_layers()
                 layer_existence = []
                 last = len(self.layers) - 1
                 for i, layer in enumerate(self.layers):
@@ -1144,10 +1145,11 @@ class TransformerEncoder(Transformer):
     
     def forward(self, x: torch.Tensor, existence_probs: torch.Tensor, is_linear: bool = False, noise_level: Optional[torch.Tensor] = None,
                 causal: bool = False, isolated_prefix: int = 0,
-                existence_fn: Optional[Callable] = None, existence_args: tuple = (), queries_apart: bool = False):
+                existence_fn: Optional[Callable] = None, existence_args: tuple = (), queries_apart: bool = False,
+                checkpoint_layers: bool = True):
         return self.encode(x, existence_probs,is_linear=is_linear,noise_level=noise_level, causal=causal,
                            isolated_prefix=isolated_prefix, existence_fn=existence_fn, existence_args=existence_args,
-                           queries_apart=queries_apart)
+                           queries_apart=queries_apart, checkpoint_layers=checkpoint_layers)
 
 class TransformerDecoder(Transformer):
     """Backward compatible TransformerDecoder using unified Transformer."""

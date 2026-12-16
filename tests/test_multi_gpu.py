@@ -69,6 +69,35 @@ def _average_worker(rank, tmp):
     h.model.bias.grad = torch.tensor([10.0, 20.0]) if rank == 0 else None
     PlZonkey._average_gradients(h)
     torch.save({"w": h.model.weight.grad, "b": h.model.bias.grad}, f"{tmp}/grad{rank}.pt")
+
+    # Only rank zero has an EMA. Each worker must sample that same model, then
+    # restore its own parameters, even if a sampler fails on just one worker.
+    h._ema_params = lambda: list(h.model.parameters())
+    h.use_ema = rank == 0
+    h._ema = [torch.full_like(p, 7.) for p in h._ema_params()] if h.use_ema else None
+    h.model.layers = [None, None]
+    h.model.train()
+    before = [p.detach().clone() for p in h._ema_params()]
+    Config.SAMPLE_METRIC_SEED = 73
+
+    def draw(level, n, seed):
+        assert not h.model.training
+        assert all((p == 7).all() for p in h._ema_params())
+        if fail and rank == 1:
+            raise RuntimeError("deliberate sampler failure on rank one")
+        return {"": [str(seed)] * n, "_plain": [str(seed + 10)] * n}
+
+    h._generation_texts = draw
+    for fail in (False, True):
+        with PlZonkey._ema_swapped(h, broadcast=True):
+            draws = PlZonkey._distributed_generation(h, 2)
+        if rank == 0 and not fail:
+            assert draws[0][""] == ["73", "73", "75", "75"]
+            assert draws[1]["_plain"] == ["84", "84", "86", "86"]
+        else:
+            assert draws is None
+        assert h.model.training
+        assert all(torch.equal(p, original) for p, original in zip(h._ema_params(), before))
     dist.destroy_process_group()
 
 
@@ -121,6 +150,7 @@ def _spreads(log):
 def test_two_processes_train_checkpoint_and_resume():
     params = json.load(open(os.path.join(ROOT, "configs", "overhaul_l3_stacked_ar.json")))
     params.update(TINY)
+    params.update(SAMPLE_METRIC_ALL_RANKS=True, SAMPLE_METRIC_SAMPLES=2, SAMPLE_STEPS=[2, 2, 2])
     with tempfile.TemporaryDirectory() as tmp:
         code, log = _train(tmp, params)
         assert code == 0, log[-6000:]
@@ -134,6 +164,7 @@ def test_two_processes_train_checkpoint_and_resume():
         files = sorted(os.listdir(os.path.join(tmp, "ckpt", runs[0])))
         assert "latest.ckpt" in files and sum(f.startswith("epoch=") for f in files) == 2, files
         assert "AR level 1" in log                                    # rank 0 printed the samples at step 6
+        assert "4 samples of level 2" in log, log[-3000:]
         latest = os.path.join(tmp, "ckpt", runs[0], "latest.ckpt")
         import torch
         ck = torch.load(latest, map_location="cpu", weights_only=False)

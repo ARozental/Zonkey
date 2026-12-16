@@ -102,6 +102,8 @@ def test_fork_config_changes_only_intended_keys():
         "T_FM_EXPONENT": 1.0,
         "DIRTY_FLOW_GATE": True,
         "DIRTY_BACKPROP_THROUGH_ESTIMATE": True,
+        "CHECKPOINT_TRANSIENT_COMPRESSOR": False,
+        "SAMPLE_METRIC_ALL_RANKS": True,
         "FLOW_FREEZE_COMPRESSOR": True,
         "DIRTY_EXTRA_NEGATIVES": True,
         "DIRTY_INTERFACE_WEIGHT": [0.0, 1.0, 1.0],
@@ -136,6 +138,8 @@ def test_l2_2gpu_baseline_config_matches_l3_slice():
     l2 = json.load(open(l2_path))
     l3_only_keys = {
         "DIRTY_BACKPROP_THROUGH_ESTIMATE",
+        "CHECKPOINT_TRANSIENT_COMPRESSOR",
+        "SAMPLE_METRIC_ALL_RANKS",
         "PARENT_TIME_TOKEN",
         "TERMINAL_INTERFACE_WEIGHT",
         "TERMINAL_INTERFACE_WINDOWS",
@@ -636,6 +640,39 @@ def test_dirty_estimate_gradients_and_frozen_recompression():
         assert [p.requires_grad for p in layer.parameters()] == flags
         with torch.no_grad():
             assert not layer._dirty_estimate(clean, t)[1].requires_grad
+    finally:
+        _restore(saved)
+
+
+def test_transient_compressor_keeps_both_input_gradients_and_dropout():
+    """The flow and estimate gradients take the same path with or without layer replay."""
+    from models.zonkey import Zonkey
+    saved = _keep()
+    try:
+        _small_l3_config()
+        Config.USE_GRADIENT_CHECKPOINTING = True
+        Config.GRADIENT_CHECKPOINT_SCOPE = "stack_layers"
+        for dropout in (0., 0.1):
+            Config.DROPOUT = dropout
+            torch.manual_seed(17)
+            for lv, layer in enumerate(Zonkey().train().layers):
+                length, width = Config.MAX_SEQ_LENGTHS[lv], Config.D_MODEL[lv]
+                mid = torch.randn(7, length, width, requires_grad=True)
+                real = torch.rand(7, length, requires_grad=True)
+                target = torch.randn(7, Config.COMPRESSION_VECTORS[lv], width)
+                noisy = torch.randn_like(target)
+                results = []
+                for checkpoint in (True, False):
+                    Config.CHECKPOINT_TRANSIENT_COMPRESSOR = checkpoint
+                    torch.manual_seed(71)
+                    estimate = layer._recompress_dirty_estimate(mid, real)
+                    (flow, _), _ = layer._frozen_compressor_flow(
+                        mid, real, noisy, target, None, None, False, None, None)
+                    (flow + (estimate * target).sum()).backward()
+                    assert all(p.grad is None for p in layer.parameters())
+                    results.append((estimate.detach(), flow.detach(), mid.grad, real.grad, torch.get_rng_state()))
+                    mid.grad = real.grad = None
+                torch.testing.assert_close(*results, rtol=0, atol=0)
     finally:
         _restore(saved)
 

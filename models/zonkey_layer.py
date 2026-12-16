@@ -133,7 +133,7 @@ class _FrozenCompressFn(torch.autograd.Function):
                 torch.cuda.set_rng_state(ctx.cuda_rng, denoised.device)
             den_leaf = denoised.detach().requires_grad_(need_den)
             ex_leaf = existence.detach().requires_grad_(need_ex)
-            est = ctx.layer.compress(den_leaf, ex_leaf)
+            est = ctx.layer._compress_for_input_grad(den_leaf, ex_leaf)
             inputs = []
             if need_den:
                 inputs.append(den_leaf)
@@ -633,7 +633,14 @@ class ZonkeyLayer(nn.Module):
                     found += 1
             assert found > 0 or stack is self.decompressor, "PROBABILISTIC_ATTENTION: a stack without a ProbabilisticAttention layer"
 
-    def compress(self, x: torch.Tensor, existence_probs: torch.Tensor) -> torch.Tensor:
+    def _compress_for_input_grad(self, x, existence_probs):
+        # This graph only lives until the immediately following autograd.grad.
+        # Keep the regular compressor and the no-grad estimate forward unchanged.
+        if Config.CHECKPOINT_TRANSIENT_COMPRESSOR:
+            return self.compress(x, existence_probs)
+        return self.compress(x, existence_probs, checkpoint_layers=False)
+
+    def compress(self, x: torch.Tensor, existence_probs: torch.Tensor, *, checkpoint_layers=True) -> torch.Tensor:
         x0 = x
         if self.local_feature_extractor is not None:
             x0 = self.local_feature_extractor(x0)
@@ -641,7 +648,8 @@ class ZonkeyLayer(nn.Module):
         x0 = torch.cat([self.compressor_cls_emd.expand(x0.shape[0], -1, -1), x0], dim=1)
         existence_probs = torch.cat([self.compressor_cls_existence_probs.expand(x0.shape[0], -1), existence_probs], dim=1)
 
-        x = _run_compiled_stack(self.compressor, (x0, existence_probs), x0, existence_probs)
+        x = _run_compiled_stack(self.compressor, (x0, existence_probs), x0, existence_probs,
+                                checkpoint_layers=checkpoint_layers)
 
         compressed = x[:, :Config.COMPRESSION_VECTORS[self.level]]
         batch_size = compressed.shape[0]
@@ -1187,7 +1195,7 @@ class ZonkeyLayer(nn.Module):
         # The data-prediction estimate x1_hat = compress(denoised) is needed by the flow loss
         # (with gradient) and by the identifiability gate (without). FLOW_FREEZE_COMPRESSOR routes
         # the flow gradient into (denoised, is_real_inferred) via _frozen_compressor_flow without
-        # _frozen_parameters(self.compressor), keeping stack_layers gradient checkpointing active
+        # _frozen_parameters(self.compressor), leaving the compressor's parameters untouched
         # and freeing compress()'s activations immediately during forward.
         freeze_flow_comp = compute_flow_loss and detach_targets and bool(getattr(Config, "FLOW_FREEZE_COMPRESSOR", False))
         need_ident = ((not clean) and gate_codes is not None and gate_ids is not None
@@ -1419,7 +1427,7 @@ class ZonkeyLayer(nn.Module):
         grad_on = torch.is_grad_enabled() and (denoised.requires_grad or is_real_inferred.requires_grad)
         den_leaf = denoised.detach().requires_grad_(grad_on and denoised.requires_grad)
         isr_leaf = is_real_inferred.detach().requires_grad_(grad_on and is_real_inferred.requires_grad)
-        x1_hat = self.compress(den_leaf, isr_leaf)
+        x1_hat = self._compress_for_input_grad(den_leaf, isr_leaf)
 
         identifiable = None
         if need_identifiable:
@@ -4203,6 +4211,7 @@ class ZonkeyLayer(nn.Module):
         treat_as_noisy: bool = False,
         use_self_cond: Optional[bool] = None,
         use_parent_time_token: bool = False,
+        refine_children: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # use_self_cond: feed each step's estimate to the next step as the self-condition.
         # None: this level's SAMPLE_SELF_COND (default on); needs Config.USE_SELF_COND.
@@ -4293,7 +4302,8 @@ class ZonkeyLayer(nn.Module):
             refine_below = float(self._level_setting("SAMPLE_CHILD_REFINE_BELOW_T", 0.0) or 0.0)
             refine_t = float(self._level_setting("SAMPLE_CHILD_REFINE_T", 0.35) or 0.0)
             refine_steps = int(self._level_setting("SAMPLE_CHILD_REFINE_STEPS", 4) or 0)
-            refine = (self.level > 0 and self.k == 1 and refine_below > 0.0 and refine_t > 0.0 and refine_steps > 0)
+            refine = (refine_children and self.level > 0 and self.k == 1 and refine_below > 0.0
+                      and refine_t > 0.0 and refine_steps > 0)
             for step in range(num_diffusion_steps):
                 t_cur = ts[step]
                 t_next = ts[step + 1]

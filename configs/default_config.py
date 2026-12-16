@@ -115,6 +115,10 @@ class Config:
     # denoise pass inside it, i.e. denoise passes run three times), "levels" (whole levels
     # only) or "passes" (each denoise pass only).
     GRADIENT_CHECKPOINT_SCOPE = "all"
+    # With stack_layers, the two compressor calls immediately followed by an
+    # input-only backward can keep their activations just until that backward.
+    # Leave checkpointing on for machines with little spare memory.
+    CHECKPOINT_TRANSIENT_COMPRESSOR = True
     EMPTY_CACHE_EVERY_N_STEPS = 4  # torch.cuda.empty_cache() cadence in training_step
     MAX_STEPS = None
     MAX_EPOCHS = 1
@@ -485,6 +489,10 @@ class Config:
     # samples/gen_L{l}_chars, their mean length. The "random seq" print then shows the first of them.
     SAMPLE_METRIC_DOCS = 0
     SAMPLE_METRIC_SAMPLES = 0
+    # Divide generation across ranks. Each draws SAMPLE_METRIC_SAMPLES per level
+    # from a fixed, distinct stream. Rank 0 scores the pooled text with its vocabulary.
+    SAMPLE_METRIC_ALL_RANKS = False
+    SAMPLE_METRIC_SEED = 0
 
     # Compile each level's compressor, decompressor and denoiser in place (PlZonkey), so
     # they also run compiled inside the checkpointed denoise passes, which execute outside

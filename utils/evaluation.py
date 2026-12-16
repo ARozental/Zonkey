@@ -145,11 +145,17 @@ def decode_down(model, level, codes, from_parent: bool = False, assembly_mode: s
 def sample_ids(model, level, n, assembly_mode: str | None = None):
     """n unconditional samples of `level` (its SAMPLER and SAMPLE_STEPS), each decoded down to
     Level-0 token IDs with every lower level at t=0 (and parent_time_token when configured): a list of n 1-D tensors."""
+    return decode_samples(model, level, model.layers[level].generate(batch_size=n, noise_level=1.0), assembly_mode)
+
+
+def decode_samples(model, level, samples, assembly_mode: str | None = None):
+    """Decode one batch of draws so two assemblies can share the same generated codes."""
     from configs.default_config import Config
 
     if assembly_mode is None:
         assembly_mode = getattr(Config, "GEN_ASSEMBLY", None)
-    seq, em, isr = model.layers[level].generate(batch_size=n, noise_level=1.0)
+    seq, em, isr = samples
+    n = len(seq)
     if level == 0:
         return [codes_to_ids(model, seq[i, : int(em[i].sum())]) for i in range(n)]
     out = []

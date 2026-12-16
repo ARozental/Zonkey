@@ -136,9 +136,8 @@ class PlZonkey(pl.LightningModule):
             if hasattr(torch._dynamo.config, "cache_size_limit"):
                 torch._dynamo.config.cache_size_limit = max(int(torch._dynamo.config.cache_size_limit), 256)
         self.tb_writer = writer
-        # EMA of weights (generation samples from the EMA copy). Stored on CPU to
-        # keep GPU memory free; updated in place (one persistent buffer, not realloc).
-        # Several GPUs: the EMA (sample prints and checkpoints) is kept on rank 0 only.
+        # Only rank 0 keeps a persistent EMA. For distributed sampling, each
+        # worker borrows the same weights for the duration of the print.
         self.use_ema = bool(getattr(Config, "USE_EMA", False)) and int(os.environ.get("LOCAL_RANK", "0")) == 0
         self.ema_decay = float(getattr(Config, "EMA_DECAY", 0.999))
         self.ema_update_every = max(1, int(getattr(Config, "EMA_UPDATE_EVERY", 1)))
@@ -320,16 +319,21 @@ class PlZonkey(pl.LightningModule):
         torch._foreach_lerp_(self._ema, params, weight)
 
     @contextlib.contextmanager
-    def _ema_swapped(self):
-        """Temporarily load EMA weights into the model (for generation), then restore."""
-        if not self.use_ema or self._ema is None:
+    def _ema_swapped(self, broadcast=False):
+        """Temporarily use rank 0's evaluation weights and restore each rank's own weights."""
+        use_ema = self.use_ema and self._ema is not None
+        if not use_ema and not broadcast:
             yield
             return
         params = self._ema_params()
         backup = [p.detach().clone() for p in params]
         try:
-            for p, e in zip(params, self._ema):
-                p.data.copy_(e.to(device=p.device, dtype=p.dtype))
+            if use_ema:
+                for p, e in zip(params, self._ema):
+                    p.data.copy_(e.to(device=p.device, dtype=p.dtype))
+            if broadcast:
+                for p in params:
+                    dist.broadcast(p.detach(), src=0)
             yield
         finally:
             for p, b in zip(params, backup):
@@ -939,10 +943,14 @@ class PlZonkey(pl.LightningModule):
         return False
 
     def _print_samples(self, batch, _print_step):
-        if not self._is_rank_zero():      # several GPUs: the other ranks wait in the next step's all_reduce
+        parallel = Config.SAMPLE_METRIC_ALL_RANKS and Config.SAMPLE_METRIC_SAMPLES > 0
+        if not self._is_rank_zero() and not parallel:
             return
-        if (_print_step % int(Config.PRINT_EVERY_N_STEPS) == 0) and (_print_step > 0):
-            with torch.no_grad():
+        every = int(Config.PRINT_EVERY_N_STEPS)
+        if every > 0 and _print_step > 0 and _print_step % every == 0:
+            device = self.model.token_embedding_layer.weight.device
+            devices = [device] if device.type == "cuda" else []
+            with torch.no_grad(), torch.random.fork_rng(devices=devices):
                 _tb_text_buf = None
                 _tb_redirect = None
                 if self.tb_writer is not None:
@@ -964,7 +972,12 @@ class PlZonkey(pl.LightningModule):
                 else:
                     _tb_redirect = contextlib.nullcontext()
 
-                with _tb_redirect, self._ema_swapped():
+                with _tb_redirect, self._ema_swapped(broadcast=parallel and self._world() > 1):
+                    # Complete all collectives before any rank-zero-only work.
+                    if parallel:
+                        draws = self._distributed_generation(Config.SAMPLE_METRIC_SAMPLES)
+                        if not self._is_rank_zero():
+                            return
                     for layer in self.model.layers:
                         layer.diagnostics_this_step = False
                         layer.aux_rows_off = True        # nothing is learnt from this forward
@@ -1059,7 +1072,11 @@ class PlZonkey(pl.LightningModule):
                             # Config.SAMPLE_METRIC_SAMPLES: that many samples in one batch, by the
                             # same sampler; the first is shown, all are scored.
                             try:
-                                self._generation_metrics(level, n_metric_samples, sample_metrics)
+                                if parallel:
+                                    if draws is not None:
+                                        self._score_generation(level, draws[level], sample_metrics)
+                                else:
+                                    self._generation_metrics(level, n_metric_samples, sample_metrics)
                             except Exception:
                                 import traceback
                                 print(f"level {level}: the samples' measurement failed:\n{traceback.format_exc()}")
@@ -1134,79 +1151,101 @@ class PlZonkey(pl.LightningModule):
                 self._eval_vocab = None
         return self._eval_vocab
 
+    def _generation_texts(self, level, n, seed=None):
+        """Draw once per sampler, then decode the same codes with each assembly."""
+        from utils.evaluation import decode_samples
+
+        layer = self.model.layers[level]
+        device = self.model.token_embedding_layer.weight.device
+
+        def draw(refine):
+            # The caller owns the RNG fork. Refinement itself is deterministic.
+            # Replay the initial noise and every subsequent renoising draw.
+            if seed is not None:
+                torch.random.default_generator.manual_seed(seed)
+                if device.type == "cuda":
+                    with torch.cuda.device(device):
+                        torch.cuda.manual_seed(seed)
+            return layer.generate(batch_size=n, noise_level=1.0, refine_children=refine)
+
+        def decode(samples, assembly=None):
+            return [self.model.token_ids_to_text(ids)
+                    for ids in decode_samples(self.model, level, samples, assembly)]
+
+        generated = draw(True)
+        result = {"": decode(generated)}
+        if level > 0 and getattr(Config, "GEN_ASSEMBLY", None) is not None and Config.STITCHER:
+            result["_stitcher"] = decode(generated, "stitcher")
+        if level > 0 and float(layer._level_setting("SAMPLE_CHILD_REFINE_BELOW_T", 0.0) or 0.0) > 0.0:
+            result["_plain"] = decode(draw(False))
+        return result
+
+    def _distributed_generation(self, n):
+        """Each rank draws n samples per level. Pool the texts before computing
+        word rates so that a rank with fewer words has less weight."""
+        world = self._world()
+        rank = dist.get_rank() if world > 1 else 0
+        levels = len(self.model.layers)
+        first_seed = Config.SAMPLE_METRIC_SEED + rank * levels
+        training = self.model.training
+        try:
+            self.model.eval()
+            with _eager_stacks():
+                local = [self._generation_texts(l, n, first_seed + l) for l in range(levels)]
+        except Exception:
+            # Even a failed sampler must join the collective. Never report a
+            # partial set as if all the preselected seeds had been evaluated.
+            import traceback
+            traceback.print_exc()
+            local = None
+        finally:
+            self.model.train(training)
+
+        shards = [local]
+        if world > 1:
+            shards = [None] * world
+            dist.all_gather_object(shards, local)
+        if rank != 0:
+            return None
+        if any(shard is None for shard in shards):
+            print("Skipping generation metrics because a rank failed to sample.")
+            return None
+        return [{key: [text for shard in shards for text in shard[l][key]]
+                 for key in local[l]} for l in range(levels)]
+
     def _generation_metrics(self, level, n, out):
-        """Config.SAMPLE_METRIC_SAMPLES: n samples of `level` from noise in one batch
-        (utils.evaluation.sample_ids: the level's SAMPLER and SAMPLE_STEPS, the levels below at
-        t=0). Prints the first as the single sample it replaces, then the numbers and two more
-        samples; the word rates and the mean length go into out."""
-        from utils.evaluation import sample_ids, word_stats, decode_down_ids, codes_to_ids
-        gen_asm = getattr(Config, "GEN_ASSEMBLY", None)
-        seq_g, em_g, isr_g = self.model.layers[level].generate(batch_size=n, noise_level=1.0)
-        if level == 0:
-            raw_ids = [codes_to_ids(self.model, seq_g[i, : int(em_g[i].sum())]) for i in range(n)]
-        else:
-            raw_ids = [
-                decode_down_ids(
-                    self.model, level - 1,
-                    self.model.assemble(level, seq_g[i:i+1], em_g[i:i+1], isr_g[i:i+1], mode=gen_asm).squeeze(0),
-                    from_parent=True, assembly_mode=gen_asm,
-                )
-                for i in range(n)
-            ]
-        texts = [self.model.token_ids_to_text(ids) for ids in raw_ids]
-        print(texts[0][:100])
-        out[f"gen_L{level}_chars"] = sum(len(t) for t in texts) / len(texts)
-        line = f"  {len(texts)} samples of level {level}: mean length {out[f'gen_L{level}_chars']:.1f} characters"
+        self._score_generation(level, self._generation_texts(level, n), out)
+
+    def _score_generation(self, level, draws, out):
+        from utils.evaluation import word_stats
         vocab = self._word_list()
-        if vocab is not None:
-            rate, rate_long, words = word_stats(texts, vocab)
-            out[f"gen_L{level}_words_per_draw"] = words / max(1, len(texts))
-            if words > 0:
-                out[f"gen_L{level}_word_rate"], out[f"gen_L{level}_word_rate_long"] = rate, rate_long
-                line += f", real words {rate:.3f} (of 4 letters or more: {rate_long:.3f}), {words} words ({out[f'gen_L{level}_words_per_draw']:.1f}/draw)"
-        print(line)
-        for text in texts[1:3]:
-            print("  " + text[:100])
-        # When GEN_ASSEMBLY overrides the default Stitcher assembly, also score the exact same
-        # generated batch with legacy Stitcher assembly so both series stay paired in TensorBoard.
-        if level > 0 and gen_asm is not None and bool(getattr(Config, "STITCHER", True)):
-            st_texts = [
-                self.model.token_ids_to_text(
-                    decode_down_ids(
-                        self.model, level - 1,
-                        self.model.assemble(level, seq_g[i:i+1], em_g[i:i+1], isr_g[i:i+1], mode="stitcher").squeeze(0),
-                        from_parent=True, assembly_mode="stitcher",
-                    )
-                )
-                for i in range(n)
-            ]
-            out[f"gen_L{level}_stitcher_chars"] = sum(len(t) for t in st_texts) / len(st_texts)
-            st_line = f"  with legacy stitcher assembly: mean length {out[f'gen_L{level}_stitcher_chars']:.1f} characters"
+        labels = {"_stitcher": "with legacy stitcher assembly", "_plain": "without the child refinement"}
+        for suffix, texts in draws.items():
+            n = len(texts)
+            prefix = f"gen_L{level}{suffix}"
+            chars = sum(len(t) for t in texts) / n
+            out[prefix + "_chars"] = chars
+            if suffix:
+                line = f"  {labels[suffix]}: mean length {chars:.1f} characters"
+            else:
+                print(texts[0][:100])
+                line = f"  {n} samples of level {level}: mean length {chars:.1f} characters"
+                if Config.SAMPLE_METRIC_ALL_RANKS:
+                    out[prefix + "_draws"] = n
             if vocab is not None:
-                st_rate, st_rate_long, st_words = word_stats(st_texts, vocab)
-                out[f"gen_L{level}_stitcher_words_per_draw"] = st_words / max(1, len(st_texts))
-                if st_words > 0:
-                    out[f"gen_L{level}_stitcher_word_rate"], out[f"gen_L{level}_stitcher_word_rate_long"] = st_rate, st_rate_long
-                    st_line += f", real words {st_rate:.3f} (of 4 letters or more: {st_rate_long:.3f}), {st_words} words"
-            print(st_line)
-        # With SAMPLE_CHILD_REFINE_BELOW_T on at this level the numbers above are the refined sampler's.
-        # The same number of samples drawn without it is scored beside them (gen_L<level>_plain_*), so a
-        # change of the sampler and the model's own progress stay apart in the logged series.
-        if level > 0 and float(self.model.layers[level]._level_setting("SAMPLE_CHILD_REFINE_BELOW_T", 0.0) or 0.0) > 0.0:
-            kept = Config.SAMPLE_CHILD_REFINE_BELOW_T
-            Config.SAMPLE_CHILD_REFINE_BELOW_T = None
-            try:
-                plain = [self.model.token_ids_to_text(ids) for ids in sample_ids(self.model, level, n)]
-            finally:
-                Config.SAMPLE_CHILD_REFINE_BELOW_T = kept
-            out[f"gen_L{level}_plain_chars"] = sum(len(t) for t in plain) / len(plain)
-            line = f"  without the child refinement: mean length {out[f'gen_L{level}_plain_chars']:.1f} characters"
-            if vocab is not None:
-                rate, rate_long, words = word_stats(plain, vocab)
+                rate, rate_long, words = word_stats(texts, vocab)
+                if suffix != "_plain":
+                    out[prefix + "_words_per_draw"] = words / n
                 if words > 0:
-                    out[f"gen_L{level}_plain_word_rate"], out[f"gen_L{level}_plain_word_rate_long"] = rate, rate_long
+                    out[prefix + "_word_rate"] = rate
+                    out[prefix + "_word_rate_long"] = rate_long
                     line += f", real words {rate:.3f} (of 4 letters or more: {rate_long:.3f}), {words} words"
+                    if not suffix:
+                        line += f" ({words / n:.1f}/draw)"
             print(line)
+            if not suffix:
+                for text in texts[1:3]:
+                    print("  " + text[:100])
 
     def _reconstruction_metrics(self, batch, leveled_compressed, n_docs, out):
         """Config.SAMPLE_METRIC_DOCS: the first n_docs documents of the batch rebuilt from all

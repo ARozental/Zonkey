@@ -388,7 +388,9 @@ def test_the_sample_print_logs_both_measurements():
             pl.model.train()
             if vocab == "given":
                 pl._eval_vocab = {"the", "cat", "of"}
+            rng = torch.get_rng_state()
             pl._print_samples(batch, 5)
+            assert torch.equal(torch.get_rng_state(), rng)
             assert all(layer._pending_clean_for_queue is None for layer in pl.model.layers)
             text = writer.texts[-1]
             assert "measurement failed" not in text, text[-3000:]
@@ -429,6 +431,32 @@ def test_the_sample_print_logs_both_measurements():
         scalars, text = printed(0, 3, vocab=None)
         assert sorted(scalars) == [f"samples/gen_L{l}_chars" for l in range(3)], sorted(scalars)
         assert "no word list for the word rates" in text
+
+        Config.SAMPLE_METRIC_ALL_RANKS = True
+        Config.SAMPLE_CHILD_REFINE_BELOW_T = [0., 0., 0.7]
+        Config.SAMPLE_CHILD_REFINE_T = 0.35
+        Config.SAMPLE_CHILD_REFINE_STEPS = 2
+        Config.SAMPLE_STEPS = [3, 3, 3]
+        scalars, _ = printed(0, 3)
+        assert scalars["samples/gen_L2_draws"] == 3
+        assert "samples/gen_L2_plain_chars" in scalars
+        pl = PlZonkey(writer=None)
+        layer = pl.model.layers[2]
+        generate = layer.generate
+        streams = {}
+
+        def capture(**kwargs):
+            state = torch.get_rng_state()
+            result = generate(**kwargs)
+            streams[kwargs["refine_children"]] = (state, torch.get_rng_state())
+            return result
+
+        with torch.no_grad(), torch.random.fork_rng(devices=[]), patch.object(layer, "generate", capture):
+            first = pl._distributed_generation(3)
+            assert first is not None and pl.model.training
+            assert all(torch.equal(a, b) for a, b in zip(streams[False], streams[True]))
+            torch.rand(5)
+            assert first == pl._distributed_generation(3)
         return scalars
     finally:
         ev.load_vocab = real_vocab
