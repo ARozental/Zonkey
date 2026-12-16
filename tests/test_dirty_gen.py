@@ -101,6 +101,7 @@ def test_fork_config_changes_only_intended_keys():
         "EMA_DECAY": 0.995,
         "T_FM_EXPONENT": 1.0,
         "DIRTY_FLOW_GATE": True,
+        "DIRTY_BACKPROP_THROUGH_ESTIMATE": True,
         "FLOW_FREEZE_COMPRESSOR": True,
         "DIRTY_EXTRA_NEGATIVES": True,
         "DIRTY_INTERFACE_WEIGHT": [0.0, 1.0, 1.0],
@@ -119,6 +120,7 @@ def test_fork_config_changes_only_intended_keys():
         "AUX_DECODE_INTERFACE": True,
     }, added
     assert changed == {
+        "ONE_LEVEL_GRADIENTS": (True, False),
         "LR_DECAY_STEPS": (125000, 200000),
         "MAX_STEPS": (200000, 300000),
         "COMPRESSION_PENALTY": ([0.5, 0.5, 0.4], [0.5, 0.4, 0.4]),
@@ -133,6 +135,7 @@ def test_l2_2gpu_baseline_config_matches_l3_slice():
     l3 = json.load(open(FORK_CONFIG))
     l2 = json.load(open(l2_path))
     l3_only_keys = {
+        "DIRTY_BACKPROP_THROUGH_ESTIMATE",
         "PARENT_TIME_TOKEN",
         "TERMINAL_INTERFACE_WEIGHT",
         "TERMINAL_INTERFACE_WINDOWS",
@@ -159,6 +162,7 @@ def test_l2_2gpu_baseline_config_matches_l3_slice():
         elif v2 != v3:
             diffs[k] = (v3, v2)
     assert diffs == {
+        "ONE_LEVEL_GRADIENTS": (False, True),
         "AGENT_LEVELS": (3, 2),
         "NUM_GPUS": (8, 2),
         "LR_DECAY_STEPS": (200000, 60000),
@@ -599,6 +603,76 @@ def test_dirty_edit_negatives_wiring_and_isolation():
         _restore(keep)
 
 
+def test_dirty_estimate_gradients_and_frozen_recompression():
+    from models.zonkey import Zonkey
+    saved = _keep()
+    try:
+        _small_l3_config()
+        Config.COMPRESSOR_CONV = True
+        Config.USE_GRADIENT_CHECKPOINTING = True
+        Config.GRADIENT_CHECKPOINT_SCOPE = "stack_layers"
+        torch.manual_seed(13)
+        layer = Zonkey().train().layers[0]
+        clean = torch.randn(4, Config.COMPRESSION_VECTORS[0], Config.D_MODEL[0], requires_grad=True)
+        t = torch.linspace(0.1, 0.8, len(clean))
+        flags = [p.requires_grad for p in layer.parameters()]
+        Config.DIRTY_BACKPROP_THROUGH_ESTIMATE = False
+        torch.manual_seed(81)
+        prev, old = layer._dirty_estimate(clean, t)
+        rng = torch.get_rng_state()
+        assert not prev.requires_grad and not old.requires_grad
+        Config.DIRTY_BACKPROP_THROUGH_ESTIMATE = True
+        torch.manual_seed(81)
+        mid, estimate = layer._dirty_estimate(clean, t)
+        torch.testing.assert_close(prev, mid)
+        torch.testing.assert_close(old, estimate)
+        assert torch.equal(torch.get_rng_state(), rng)
+        assert not mid.requires_grad and estimate.requires_grad
+        estimate.backward(torch.randn_like(estimate))
+        assert clean.grad is None and layer.compressor_cls_emd.grad is None
+        for mod in (layer.compressor, layer.local_feature_extractor):
+            assert all(p.grad is None for p in mod.parameters())
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in layer.denoiser.parameters())
+        assert [p.requires_grad for p in layer.parameters()] == flags
+        with torch.no_grad():
+            assert not layer._dirty_estimate(clean, t)[1].requires_grad
+    finally:
+        _restore(saved)
+
+
+def test_dirty_estimate_center_and_self_condition_independent():
+    from models.zonkey import Zonkey
+    saved = _keep()
+    try:
+        _small_l3_config()
+        Config.DIRTY_BACKPROP_THROUGH_ESTIMATE = True
+        Config.ONE_LEVEL_GRADIENTS = False
+        Config.FLOW_FREEZE_COMPRESSOR = True
+        torch.manual_seed(13)
+        model, batch = Zonkey().train(), _batch()
+        layer = model.layers[0]
+        original = layer._dirty_estimate
+        estimates = []
+
+        def capture(*args):
+            mid, estimate = original(*args)
+            estimates.append(estimate)
+            return mid, estimate
+
+        layer._dirty_estimate = capture
+        for center, token in ((False, False), (True, False), (False, True), (True, True)):
+            Config.DIRTY_TRUE_CODE_PROB = 0.0 if center else 1.0
+            Config.USE_SELF_COND = token
+            Config.DIRTY_SELF_COND_PROB = float(token)
+            torch.manual_seed(73)
+            _, losses = model(batch)
+            grad, = torch.autograd.grad(losses[0]["dirty_reconstruction_loss"], estimates.pop())
+            assert torch.isfinite(grad).all()
+            assert bool(grad.abs().sum()) == (center or token), (center, token)
+    finally:
+        _restore(saved)
+
+
 if __name__ == "__main__":
     test_fork_config_changes_only_intended_keys()
     test_l2_2gpu_baseline_config_matches_l3_slice()
@@ -608,4 +682,6 @@ if __name__ == "__main__":
     test_encode_lr_scale_and_2group_checkpoint_remap()
     test_hybrid_sample_ode_below_t()
     test_dirty_edit_negatives_wiring_and_isolation()
+    test_dirty_estimate_gradients_and_frozen_recompression()
+    test_dirty_estimate_center_and_self_condition_independent()
     print("ALL DIRTY-GEN TESTS PASSED")

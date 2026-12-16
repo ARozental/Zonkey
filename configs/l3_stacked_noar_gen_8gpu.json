@@ -245,6 +245,7 @@
     "FM_PASS": false,
     "DIRTY_TRUE_CODE_PROB": 0.5,
     "DIRTY_SELF_COND_PROB": 0.5,
+    "DIRTY_BACKPROP_THROUGH_ESTIMATE": true,
     "DIRTY_FLOW_LOSS": true,
     "DIRTY_FLOW_GATE": true,
     "FLOW_FREEZE_COMPRESSOR": true,

@@ -612,6 +612,11 @@ def test_gradients_are_the_same_under_every_gradient_checkpoint_scope():
     rows' draws must be the same in both runs, also when no caller sets a step (a counter that
     advanced per call gave a CheckpointError, or a wrong gradient when the shapes happened to
     match). Same weights, batch and seed: the same loss and the same gradient in every scope."""
+    for through_estimate in (False, True):
+        _check_checkpoint_scopes(through_estimate)
+
+
+def _check_checkpoint_scopes(through_estimate):
     from test_parent_time_token import _keep, _restore
     from models.zonkey import aggregate_leveled_losses
     saved = _keep()
@@ -619,6 +624,7 @@ def test_gradients_are_the_same_under_every_gradient_checkpoint_scope():
         results = {}
         for scope in (None, "stack_layers", "passes", "levels", "all"):
             model, batch = _model_and_batch([0.5, 0.5, 0.5], True, True, scope=scope)
+            Config.DIRTY_BACKPROP_THROUGH_ESTIMATE = through_estimate
             assert all(layer.aux_step is None for layer in model.layers)      # nobody set a step
             torch.manual_seed(1)
             _, losses = model(batch)

@@ -542,6 +542,10 @@ class Config:
     # DIRTY_FLOW_LOSS: the flow-velocity loss on the dirty pass's estimate as well.
     FM_PASS = True
     DIRTY_TRUE_CODE_PROB = 0.0
+    # Backpropagate the dirty pass through its preliminary estimate, both as
+    # the next noise center and as self-conditioning. The clean starting code,
+    # recompression weights and the path-loss reference stay fixed on this path.
+    DIRTY_BACKPROP_THROUGH_ESTIMATE = False
     DIRTY_FLOW_LOSS = False
     # True: weight dirty_flow_velocity_loss per sample by 1 on true-code-centered rows (so high-t
     # flow matching keeps full supervision across t in [0, 1]) and by (1 - t_mid) * identifiable on

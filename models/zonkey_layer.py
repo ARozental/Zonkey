@@ -613,6 +613,30 @@ class ZonkeyLayer(nn.Module):
 
         return compressed_flat.view(batch_size, Config.COMPRESSION_VECTORS[self.level], -1)
 
+    def _recompress_dirty_estimate(self, denoised, existence):
+        # Freeze for this call only. compress also uses the CLS parameter and
+        # optional local feature extractor outside self.compressor.
+        with _frozen_parameters(self):
+            return self.compress(denoised, existence)
+
+    @torch._dynamo.disable(recursive=False)
+    def _dirty_estimate(self, clean_compressed, t_mid):
+        """The first denoising pass and its feedback to the second pass."""
+        through = torch.is_grad_enabled() and Config.DIRTY_BACKPROP_THROUGH_ESTIMATE
+        with torch.set_grad_enabled(through):
+            mid, _, real = self.denoise_and_reconstruct(clean_compressed.detach(), noise_level=t_mid)
+            if not through:
+                estimate = self.compress(mid, real)
+            elif _transformer._checkpoint_layers():
+                # A temporary freeze disables per-layer checkpoints. Replay
+                # the whole recompression under the same freeze instead.
+                estimate = torch.utils.checkpoint.checkpoint(
+                    self._recompress_dirty_estimate, mid, real, use_reentrant=False)
+            else:
+                estimate = self._recompress_dirty_estimate(mid, real)
+        # The path loss uses mid as a reference. Only estimate carries feedback.
+        return mid.detach(), estimate
+
     def compute_bos_probability_splitter(self, vectors: torch.Tensor) -> torch.Tensor:
         #this uses the splitter's bos classifier, we don't actually have to do so and I'm not sure if this using it is good.
         #in fact why would we even use the same bos classifier for decompressed and denoised
@@ -3457,18 +3481,16 @@ class ZonkeyLayer(nn.Module):
             b_mid = self.beta_dist.sample((batch,)).to(clean_compressed.dtype)
             t_dirty = self.u_to_t(u_dirty)
             t_mid = self.u_to_t(u_dirty + (1.0 - u_dirty) * b_mid)
-            denoised_mid, _, is_real_mid = self.denoise_and_reconstruct(clean_compressed, noise_level=t_mid)
-            recompressed = self.compress(denoised_mid, is_real_mid)
+        denoised_mid, recompressed = self._dirty_estimate(clean_compressed, t_mid)
+        with torch.no_grad():
             # DIRTY_TRUE_CODE_PROB: these samples are centered on the true code with the null
             # self-condition (the FM pass's input), weighted as a clean estimate (1 - t_mid -> 1).
             q_true = float(getattr(Config, "DIRTY_TRUE_CODE_PROB", 0.0))
             sc_keep = None
             fresh = None
-            center = recompressed
             mid_weight = 1.0 - t_mid
             if q_true > 0:
                 fresh = torch.rand(batch, device=clean_compressed.device) < q_true
-                center = torch.where(fresh.view(-1, *([1] * (recompressed.dim() - 1))), fm_source.detach(), recompressed)
                 # DIRTY_SELF_COND_PROB: the self-condition is drawn independently of the centre.
                 # None keeps the old coupling (self-condition exactly on the estimate-centred
                 # states). With the coupling the token tells the model which kind of state it
@@ -3482,6 +3504,10 @@ class ZonkeyLayer(nn.Module):
                 else:
                     sc_keep = torch.rand(batch, device=clean_compressed.device) < float(p_sc)
                 mid_weight = torch.where(fresh, torch.ones_like(mid_weight), mid_weight)
+        # Select outside no_grad so estimate-centered rows keep their gradient.
+        center = recompressed
+        if fresh is not None:
+            center = torch.where(fresh.view(-1, *([1] * (recompressed.dim() - 1))), fm_source.detach(), recompressed)
         dirty_self_cond = recompressed if Config.USE_SELF_COND else None
         dirty_share = splitter_existence_share * mid_weight.unsqueeze(1)
         dirty_flow = bool(getattr(Config, "DIRTY_FLOW_LOSS", False))
