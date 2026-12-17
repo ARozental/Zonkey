@@ -140,8 +140,10 @@ class PlZonkey(pl.LightningModule):
         # worker borrows the same weights for the duration of the print.
         self.use_ema = bool(getattr(Config, "USE_EMA", False)) and int(os.environ.get("LOCAL_RANK", "0")) == 0
         self.ema_decay = float(getattr(Config, "EMA_DECAY", 0.999))
+        self.extra_ema_decays = self._parse_extra_ema_decays(self.ema_decay)
         self.ema_update_every = max(1, int(getattr(Config, "EMA_UPDATE_EVERY", 1)))
         self._ema = None  # lazily initialized list parallel to trainable params
+        self._extra_emas = {}  # {decay_float: list[Tensor]} for secondary EMAs on rank 0
         # Added to global_step for the LR schedule and TensorBoard steps. run_trainer sets it
         # to the checkpoint's step on a weights-only resume (Lightning restarts global_step at 0).
         self._schedule_offset = int(getattr(Config, "LR_SCHEDULE_OFFSET", 0) or 0)
@@ -288,6 +290,21 @@ class PlZonkey(pl.LightningModule):
                     p.requires_grad_(not frozen)
             print(f"level {l} {'frozen' if frozen else 'unfrozen'} at step {step}")
 
+    @staticmethod
+    def _parse_extra_ema_decays(primary_decay: float) -> tuple[float, ...]:
+        raw = getattr(Config, "EXTRA_EMA_DECAYS", None)
+        if raw is None:
+            return ()
+        items = [raw] if isinstance(raw, (int, float)) else list(raw)
+        out = []
+        for d in items:
+            if d is None:
+                continue
+            fd = float(d)
+            if abs(fd - primary_decay) > 1e-12 and all(abs(fd - prev) > 1e-12 for prev in out):
+                out.append(fd)
+        return tuple(out)
+
     def load_ema_state(self, ema_state):
         """Restore EMA weights only if they match the current parameter list exactly;
         otherwise (architecture changed) the EMA restarts from the current weights."""
@@ -301,6 +318,35 @@ class PlZonkey(pl.LightningModule):
         self._ema = None
         return False
 
+    def load_extra_ema_states(self, extra_states, fallback_ema=None):
+        """Restore secondary EMA buffers (Config.EXTRA_EMA_DECAYS). Any newly configured decay
+        missing from an older single-EMA checkpoint is warm-started from `fallback_ema` when given."""
+        self._extra_emas = {}
+        if not self.extra_ema_decays:
+            return True
+        params = self._ema_params()
+        ok = True
+        raw_map = extra_states if isinstance(extra_states, dict) else {}
+        for d in self.extra_ema_decays:
+            matched = None
+            for k, v in raw_map.items():
+                try:
+                    if abs(float(k) - d) <= 1e-12:
+                        matched = v
+                        break
+                except (TypeError, ValueError):
+                    continue
+            if (matched is not None and len(matched) == len(params)
+                    and all(tuple(e.shape) == tuple(p.shape) for e, p in zip(matched, params))):
+                self._extra_emas[d] = [e.clone() for e in matched]
+            elif (fallback_ema is not None and len(fallback_ema) == len(params)
+                  and all(tuple(e.shape) == tuple(p.shape) for e, p in zip(fallback_ema, params))):
+                self._extra_emas[d] = [e.clone() for e in fallback_ema]
+                print(f"Initialized extra EMA (decay={d:g}) from primary EMA (decay={self.ema_decay:g})")
+            else:
+                ok = False
+        return ok
+
     def _schedule_step(self):
         return int(self.global_step) + int(self._schedule_offset)
 
@@ -312,16 +358,36 @@ class PlZonkey(pl.LightningModule):
         params = [p.detach() for p in self._ema_params()]
         if self._ema is None:
             self._ema = [p.float().clone() for p in params]
-            return
-        if self._ema[0].device != params[0].device:
-            self._ema = [e.to(device=p.device, dtype=torch.float32) for e, p in zip(self._ema, params)]
-        weight = 1.0 - self.ema_decay ** self.ema_update_every
-        torch._foreach_lerp_(self._ema, params, weight)
+        else:
+            if self._ema[0].device != params[0].device:
+                self._ema = [e.to(device=p.device, dtype=torch.float32) for e, p in zip(self._ema, params)]
+            weight = 1.0 - self.ema_decay ** self.ema_update_every
+            torch._foreach_lerp_(self._ema, params, weight)
+        for d in self.extra_ema_decays:
+            buf = self._extra_emas.get(d)
+            if buf is None:
+                self._extra_emas[d] = [p.float().clone() for p in params]
+            else:
+                if buf[0].device != params[0].device:
+                    buf = [e.to(device=p.device, dtype=torch.float32) for e, p in zip(buf, params)]
+                    self._extra_emas[d] = buf
+                w_d = 1.0 - d ** self.ema_update_every
+                torch._foreach_lerp_(buf, params, w_d)
+
+    def _select_ema_buffer(self, decay=None):
+        if decay is None or abs(float(decay) - self.ema_decay) <= 1e-12:
+            return self._ema
+        target = float(decay)
+        for d, buf in self._extra_emas.items():
+            if abs(d - target) <= 1e-12:
+                return buf
+        raise KeyError(f"EMA decay {decay} not available (loaded: {[self.ema_decay, *self._extra_emas.keys()]})")
 
     @contextlib.contextmanager
-    def _ema_swapped(self, broadcast=False):
+    def _ema_swapped(self, broadcast=False, decay=None):
         """Temporarily use rank 0's evaluation weights and restore each rank's own weights."""
-        use_ema = self.use_ema and self._ema is not None
+        ema_buf = self._select_ema_buffer(decay) if self.use_ema else None
+        use_ema = self.use_ema and ema_buf is not None
         if not use_ema and not broadcast:
             yield
             return
@@ -329,7 +395,7 @@ class PlZonkey(pl.LightningModule):
         backup = [p.detach().clone() for p in params]
         try:
             if use_ema:
-                for p, e in zip(params, self._ema):
+                for p, e in zip(params, ema_buf):
                     p.data.copy_(e.to(device=p.device, dtype=p.dtype))
             if broadcast:
                 for p in params:
@@ -342,6 +408,11 @@ class PlZonkey(pl.LightningModule):
     def on_save_checkpoint(self, checkpoint):
         if self.use_ema and self._ema is not None:
             checkpoint["ema_state"] = [e.detach().cpu() for e in self._ema]
+        if self.use_ema and self._extra_emas:
+            checkpoint["extra_ema_states"] = {
+                f"{d:g}": [e.detach().cpu() for e in buf]
+                for d, buf in self._extra_emas.items() if buf is not None
+            }
         checkpoint["optimizer_layout_version"] = 2
         # The schedule step at save time, so a weights-only resume can continue the LR curve.
         checkpoint["schedule_step"] = self._schedule_step()
@@ -446,7 +517,11 @@ class PlZonkey(pl.LightningModule):
             # Rank 0 in multi-GPU also holds (num_gpus - 1) ~0.52 GB NCCL peer contexts, EMA (~1x fp32
             # params if not yet initialized), optimizer state (~opt_gb), and one 64 MiB collective bucket.
             nccl_gb = (num_gpus - 1) * 0.52 + 0.064 if num_gpus > 1 else 0.0
-            ema_gb = (param_bytes / 1024**3) if (getattr(Config, "USE_EMA", False) and self._ema is None) else 0.0
+            unallocated_emas = (0 if (self._ema and self._ema[0].is_cuda) else 1) + sum(
+                0 if (self._extra_emas.get(d) and self._extra_emas[d][0].is_cuda) else 1
+                for d in self.extra_ema_decays
+            )
+            ema_gb = (unallocated_emas * param_bytes / 1024**3) if getattr(Config, "USE_EMA", False) else 0.0
             opt_gb = opt_bytes / 1024**3
             est_rank0_gb = peak_gb + opt_gb + nccl_gb + ema_gb
             self._last_calibrate_est_rank0_gb = round(est_rank0_gb, 2)
@@ -665,6 +740,11 @@ class PlZonkey(pl.LightningModule):
             checkpoint["ema_state"] = list(checkpoint["ema_state"]) + [
                 torch.zeros(p.shape, dtype=torch.float32, device="cpu") for p in new_tok_params
             ]
+        if isinstance(checkpoint.get("extra_ema_states"), dict):
+            checkpoint["extra_ema_states"] = {
+                k: list(v) + [torch.zeros(p.shape, dtype=torch.float32, device="cpu") for p in new_tok_params]
+                for k, v in checkpoint["extra_ema_states"].items() if v is not None
+            }
         opt_states = checkpoint.get("optimizer_states", [])
         if opt_states:
             opt_state = opt_states[0]
@@ -803,6 +883,8 @@ class PlZonkey(pl.LightningModule):
         # Restore EMA weights if present (so EMA survives stop/resume).
         if self.use_ema and checkpoint.get("ema_state") is not None:
             self.load_ema_state(checkpoint["ema_state"])
+        if self.use_ema and self.extra_ema_decays:
+            self.load_extra_ema_states(checkpoint.get("extra_ema_states"), fallback_ema=self._ema)
 
         # Keep the LR schedule continuous if this checkpoint itself came from a
         # weights-only resume (its global_step restarted at 0 while the schedule did not).

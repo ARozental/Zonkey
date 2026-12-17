@@ -103,6 +103,7 @@ class Config:
     # EMA of weights — generation samples from the EMA copy (much more coherent).
     USE_EMA = True
     EMA_DECAY = 0.999
+    EXTRA_EMA_DECAYS = None  # optional extra EMA decay(s), e.g. [0.999], kept on rank 0 in extra_ema_states
     EMA_UPDATE_EVERY = 1   # update EMA every N optimizer steps (raise to cut CPU<->GPU copies)
 
 

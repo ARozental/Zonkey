@@ -22,6 +22,8 @@ def main():
     ap.add_argument("--trained_with", default="configs/overhaul_l3_stacked_ar.json",
                     help="config json the checkpoint was trained with (defaults + this file)")
     ap.add_argument("--keep_schedule", action="store_true", help="continue the old LR schedule step")
+    ap.add_argument("--ema_decay", type=float, default=None,
+                    help="select a specific EMA decay (e.g. 0.995 or 0.999 from extra_ema_states)")
     args = ap.parse_args()
     from configs.default_config import Config
     for k, v in json.load(open(args.trained_with)).items():
@@ -31,6 +33,13 @@ def main():
     from models.zonkey import Zonkey
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     ema = ck.get("ema_state")
+    if args.ema_decay is not None:
+        primary_d = float(getattr(Config, "EMA_DECAY", 0.999))
+        if abs(float(args.ema_decay) - primary_d) > 1e-12:
+            extra = ck.get("extra_ema_states") or {}
+            ema = next((v for k, v in extra.items() if abs(float(k) - float(args.ema_decay)) <= 1e-12), None)
+            if ema is None:
+                raise SystemExit(f"checkpoint has no EMA state for decay={args.ema_decay} (extra keys: {list(extra)})")
     if ema is None:
         raise SystemExit("checkpoint has no ema_state")
     with torch.device("meta"):

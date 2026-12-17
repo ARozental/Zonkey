@@ -99,9 +99,10 @@ def test_fork_config_changes_only_intended_keys():
         "SAMPLE_CHILD_REFINE_T": 0.35,
         "SAMPLE_CHILD_REFINE_STEPS": 4,
         "EMA_DECAY": 0.995,
+        "EXTRA_EMA_DECAYS": [0.999],
         "T_FM_EXPONENT": 1.0,
         "DIRTY_FLOW_GATE": True,
-        "DIRTY_BACKPROP_THROUGH_ESTIMATE": False,
+        "DIRTY_BACKPROP_THROUGH_ESTIMATE": True,
         "CHECKPOINT_TRANSIENT_COMPRESSOR": False,
         "SAMPLE_METRIC_ALL_RANKS": True,
         "FLOW_FREEZE_COMPRESSOR": True,
@@ -122,8 +123,11 @@ def test_fork_config_changes_only_intended_keys():
         "AUX_DECODE_INTERFACE": True,
     }, added
     assert changed == {
-        "LEARNING_RATE": (0.0001, 1e-05),
-        "MUON_LR": (0.0015, 0.00015),
+        "ONE_LEVEL_GRADIENTS": (True, False),
+        "LEARNING_RATE": (0.0001, 2.5e-06),
+        "MUON_LR": (0.0015, 3.75e-05),
+        "WARMUP_STEPS": (1500, 3000),
+        "RESUME_WARMUP_STEPS": (500, 1000),
         "LR_DECAY_STEPS": (125000, 200000),
         "MAX_STEPS": (200000, 300000),
         "COMPRESSION_PENALTY": ([0.5, 0.5, 0.4], [0.5, 0.4, 0.4]),
@@ -138,6 +142,7 @@ def test_l2_2gpu_baseline_config_matches_l3_slice():
     l3 = json.load(open(FORK_CONFIG))
     l2 = json.load(open(l2_path))
     l3_only_keys = {
+        "EXTRA_EMA_DECAYS",
         "DIRTY_BACKPROP_THROUGH_ESTIMATE",
         "CHECKPOINT_TRANSIENT_COMPRESSOR",
         "SAMPLE_METRIC_ALL_RANKS",
@@ -167,8 +172,11 @@ def test_l2_2gpu_baseline_config_matches_l3_slice():
         elif v2 != v3:
             diffs[k] = (v3, v2)
     assert diffs == {
-        "LEARNING_RATE": (1e-05, 0.0001),
-        "MUON_LR": (0.00015, 0.0015),
+        "ONE_LEVEL_GRADIENTS": (False, True),
+        "LEARNING_RATE": (2.5e-06, 0.0001),
+        "MUON_LR": (3.75e-05, 0.0015),
+        "WARMUP_STEPS": (3000, 1500),
+        "RESUME_WARMUP_STEPS": (1000, 500),
         "AGENT_LEVELS": (3, 2),
         "NUM_GPUS": (8, 2),
         "LR_DECAY_STEPS": (200000, 60000),
@@ -746,6 +754,54 @@ def test_dirty_estimate_center_and_self_condition_independent():
         _restore(saved)
 
 
+def test_dual_ema_update_checkpoint_and_swap():
+    from models.zonkey import PlZonkey
+    saved = _keep()
+    try:
+        _small_l3_config()
+        Config.USE_EMA = True
+        Config.EMA_DECAY = 0.995
+        Config.EXTRA_EMA_DECAYS = [0.999]
+        torch.manual_seed(21)
+        pl = PlZonkey(writer=None)
+        assert pl.extra_ema_decays == (0.999,)
+
+        # Simulate resuming from a legacy single-EMA checkpoint (e.g. Arm A 225k):
+        # 0.999 should warm-start from the loaded 0.995 ema_state, then diverge at its slower rate.
+        legacy_ema = [torch.full_like(p, 2.0, dtype=torch.float32) for p in pl._ema_params()]
+        pl.on_load_checkpoint({"state_dict": pl.state_dict(), "ema_state": legacy_ema})
+        assert all((e == 2.0).all() for e in pl._ema)
+        assert all((e == 2.0).all() for e in pl._extra_emas[0.999])
+
+        with torch.no_grad():
+            for p in pl._ema_params():
+                p.fill_(10.0)
+        pl._ema_update()
+        exp_995 = 2.0 + (1.0 - 0.995) * (10.0 - 2.0)
+        exp_999 = 2.0 + (1.0 - 0.999) * (10.0 - 2.0)
+        assert all(torch.allclose(e, torch.full_like(e, exp_995)) for e in pl._ema)
+        assert all(torch.allclose(e, torch.full_like(e, exp_999)) for e in pl._extra_emas[0.999])
+
+        # Swapping selects either EMA decay and cleanly restores online weights (10.0).
+        with pl._ema_swapped():
+            assert all(torch.allclose(p, torch.full_like(p, exp_995)) for p in pl._ema_params())
+        with pl._ema_swapped(decay=0.999):
+            assert all(torch.allclose(p, torch.full_like(p, exp_999)) for p in pl._ema_params())
+        assert all((p == 10.0).all() for p in pl._ema_params())
+
+        # Saving and reloading preserves both EMA states independently.
+        ckpt = {"state_dict": pl.state_dict()}
+        pl.on_save_checkpoint(ckpt)
+        assert "ema_state" in ckpt and "0.999" in ckpt.get("extra_ema_states", {})
+        pl2 = PlZonkey(writer=None)
+        pl2.on_load_checkpoint(ckpt)
+        assert all(torch.allclose(e, torch.full_like(e, exp_995)) for e in pl2._ema)
+        assert all(torch.allclose(e, torch.full_like(e, exp_999)) for e in pl2._extra_emas[0.999])
+        print("dual EMA (0.995 + 0.999): warm-start from single EMA, independent updates, ckpt save/load, and swap verified")
+    finally:
+        _restore(saved)
+
+
 if __name__ == "__main__":
     test_fork_config_changes_only_intended_keys()
     test_l2_2gpu_baseline_config_matches_l3_slice()
@@ -758,4 +814,5 @@ if __name__ == "__main__":
     test_dirty_estimate_gradients_and_frozen_recompression()
     test_dirty_recompression_survives_a_change_in_saved_tensors()
     test_dirty_estimate_center_and_self_condition_independent()
+    test_dual_ema_update_checkpoint_and_swap()
     print("ALL DIRTY-GEN TESTS PASSED")

@@ -108,6 +108,8 @@ def run_training(args):
                 print(f"Attention gates new to loaded layers, started open: {opened} tensors")
             if checkpoint.get("ema_state") is not None and model.use_ema:
                 model.load_ema_state(checkpoint["ema_state"])
+            if model.use_ema and model.extra_ema_decays:
+                model.load_extra_ema_states(checkpoint.get("extra_ema_states"), fallback_ema=model._ema)
             # Lightning restarts global_step at 0 on a weights-only resume: continue the LR
             # schedule (and TensorBoard steps) from where the checkpoint stopped.
             if not int(getattr(Config, "LR_SCHEDULE_OFFSET", 0) or 0):
