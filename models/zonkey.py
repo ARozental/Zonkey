@@ -148,6 +148,28 @@ class PlZonkey(pl.LightningModule):
         # to the checkpoint's step on a weights-only resume (Lightning restarts global_step at 0).
         self._schedule_offset = int(getattr(Config, "LR_SCHEDULE_OFFSET", 0) or 0)
         self._run_start_step = 0
+        self._freeze_state = None
+        self._validate_schedule()
+
+    def _validate_schedule(self):
+        starts = Config.FREEZE_ENCODER_FROM
+        if starts is not None and (
+            not isinstance(starts, (list, tuple)) or len(starts) > len(self.model.layers)
+            or any(s is not None and (type(s) is not int or s < 0) for s in starts)
+        ):
+            raise ValueError("FREEZE_ENCODER_FROM needs nonnegative integer steps or null, one per level")
+        if type(Config.EXTENDED_GRADIENTS_FROM_STEP) is not int or Config.EXTENDED_GRADIENTS_FROM_STEP < 0:
+            raise ValueError("EXTENDED_GRADIENTS_FROM_STEP needs a nonnegative integer step")
+        tail = Config.LR_EXPONENTIAL_TAIL
+        if tail is not None and (
+            str(Config.LR_SCHEDULE).lower() != "exponential"
+            or not isinstance(tail, dict) or set(tail) != {"end_step", "end_ratio"}
+            or type(tail["end_step"]) is not int or tail["end_step"] <= Config.LR_DECAY_STEPS
+            or type(tail["end_ratio"]) not in (float, int)
+            or not 0 < tail["end_ratio"] <= Config.MIN_LR_RATIO
+        ):
+            raise ValueError("LR_EXPONENTIAL_TAIL needs exponential decay, end_step after LR_DECAY_STEPS "
+                             "and 0 < end_ratio <= MIN_LR_RATIO")
 
     # ---- several GPUs (Config.NUM_GPUS) ----
     @staticmethod
@@ -270,25 +292,47 @@ class PlZonkey(pl.LightningModule):
             self._ema_param_list = [p for p in self.model.parameters() if p.requires_grad]
         return self._ema_param_list
 
+    @torch.no_grad()
     def _apply_level_freezing(self, step: int):
-        """FREEZE_LEVELS_UNTIL [n0, n1, ...]: level l is frozen (only encodes, no losses, no
-        updates) while the schedule step is below n_l, e.g. a new top level trained on finished
-        lower levels before everything trains together."""
-        until = getattr(Config, "FREEZE_LEVELS_UNTIL", None)
-        if not until:
+        """Reconstruct the active stages from the absolute step, including on mid-stage resume.
+
+        A permanently fixed encoder still runs the whole level, including its decoder losses.
+        Only fully frozen levels take the encode-only shortcut. Keep the optimizer and EMA
+        parameter order intact throughout, including on ranks without EMA buffers.
+        """
+        until = Config.FREEZE_LEVELS_UNTIL or ()
+        starts = Config.FREEZE_ENCODER_FROM or ()
+        if not until and not starts and self._freeze_state is None:
             return
-        trainable = {id(p) for p in self._ema_params()}   # fixes the EMA list before any change
-        for l, layer in enumerate(self.model.layers):
-            frozen = l < len(until) and bool(until[l]) and step < int(until[l])
-            if frozen == layer.frozen:
+        highest = max((i for i, s in enumerate(starts) if s is not None and step >= s), default=-1)
+        temporary = {i for i, s in enumerate(until) if s and step < int(s)}
+        state = (highest, temporary)
+        if state == self._freeze_state:
+            return
+        # Layers share registered references to their children. named_parameters() yields
+        # each tensor once under its original owner, unlike layer.parameters().
+        indices = {id(p): i for i, p in enumerate(self._ema_params())}
+        for name, p in self.model.named_parameters():
+            if id(p) not in indices:  # intrinsically fixed, e.g. compressor_cls_existence_probs
                 continue
-            layer.frozen = frozen
-            for n, p in self.model.named_parameters():
-                cn = n[len("_orig_mod."):] if n.startswith("_orig_mod.") else n
-                own = cn.startswith(f"layers.{l}.") or cn.startswith(f"parent_time_tokens.{l}") or (l == 0 and cn.startswith("token_embedding_layer."))
-                if own and id(p) in trainable:      # never touch the fixed (requires_grad False) ones
-                    p.requires_grad_(not frozen)
-            print(f"level {l} {'frozen' if frozen else 'unfrozen'} at step {step}")
+            cn = name.removeprefix("_orig_mod.")
+            level = self._param_level(cn)
+            permanent = level < highest or (level == highest and self._is_encode_param(cn))
+            p.requires_grad_(not (permanent or level in temporary))
+            if not p.requires_grad:
+                p.grad = None
+            if permanent:
+                # Keep the online vocabulary unchanged at the transition. Both evaluation
+                # averages should read that exact vocabulary from the first frozen step.
+                for buf in (self._ema, *self._extra_emas.values()):
+                    if buf is not None:
+                        buf[indices[id(p)]].copy_(p)
+        for i, layer in enumerate(self.model.layers):
+            layer.frozen = i < highest or i in temporary
+        self._freeze_state = state
+        if self._is_rank_zero():
+            print(f"step {step}: fixed encoders through level {highest if highest >= 0 else 'none'}, "
+                  f"fully frozen levels {[i for i, layer in enumerate(self.model.layers) if layer.frozen]}")
 
     @staticmethod
     def _parse_extra_ema_decays(primary_decay: float) -> tuple[float, ...]:
@@ -552,8 +596,11 @@ class PlZonkey(pl.LightningModule):
                 group["base_lr"] = (Config.MUON_LR if group.get("use_muon")
                                     else Config.LEARNING_RATE) * float(group.get("level_lr_scale", 1.0))
                 group["lr"] = group["base_lr"] * factor
-        print(f"LR schedule: {getattr(Config, 'LR_SCHEDULE', 'cosine')}, schedule step {self._schedule_step()}, "
-              f"factor {factor:.4f}, horizon {Config.LR_DECAY_STEPS}, floor {Config.MIN_LR_RATIO}")
+        tail = Config.LR_EXPONENTIAL_TAIL
+        final_step = tail["end_step"] if tail else Config.LR_DECAY_STEPS
+        final_ratio = tail["end_ratio"] if tail else Config.MIN_LR_RATIO
+        print(f"LR schedule: {Config.LR_SCHEDULE}, schedule step {self._schedule_step()}, "
+              f"factor {factor:.6g}, horizon {final_step}, floor {final_ratio}")
         if int(getattr(Config, "SAMPLE_METRIC_SAMPLES", 0) or 0) > 0 and self._is_rank_zero():
             self._word_list()      # read or built now: a missing word list shows at the start, not at the first print
 
@@ -573,9 +620,15 @@ class PlZonkey(pl.LightningModule):
         schedule = str(getattr(Config, "LR_SCHEDULE", "cosine")).lower()
         if schedule == "constant":
             return warm
-        progress = min(1.0, self._schedule_step() / max(1, int(Config.LR_DECAY_STEPS)))
+        step = self._schedule_step()
+        progress = min(1.0, step / max(1, int(Config.LR_DECAY_STEPS)))
         floor = float(Config.MIN_LR_RATIO)
         if schedule == "exponential":
+            tail = Config.LR_EXPONENTIAL_TAIL
+            if tail is not None and step >= Config.LR_DECAY_STEPS:
+                elapsed = step - Config.LR_DECAY_STEPS
+                fraction = min(1.0, elapsed / (tail["end_step"] - Config.LR_DECAY_STEPS))
+                return warm * floor * (tail["end_ratio"] / floor) ** fraction
             return warm * floor ** progress
         cosine = floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
         return warm * cosine
@@ -583,6 +636,12 @@ class PlZonkey(pl.LightningModule):
     def _warmup_factor(self):
         # Kept for backward compatibility; the schedule lives in _lr_factor.
         return self._lr_factor()
+
+    @staticmethod
+    def _param_level(name: str) -> int:
+        if name.startswith(("layers.", "parent_time_tokens.")):
+            return int(name.split(".")[1])
+        return 0  # token_embedding_layer
 
     @staticmethod
     def _is_encode_param(name: str) -> bool:
@@ -617,10 +676,7 @@ class PlZonkey(pl.LightningModule):
         encode_of = {}
         for name, p in self.model.named_parameters():
             cname = name[len("_orig_mod."):] if name.startswith("_orig_mod.") else name
-            if cname.startswith("layers.") or cname.startswith("parent_time_tokens."):
-                level_of[id(p)] = int(cname.split(".")[1])
-            else:
-                level_of[id(p)] = 0
+            level_of[id(p)] = self._param_level(cname)
             encode_of[id(p)] = self._is_encode_param(cname)
             if p.requires_grad:
                 use_muon = (
@@ -912,6 +968,7 @@ class PlZonkey(pl.LightningModule):
         diag = diag_every > 0 and log_step % diag_every == 0
         for layer in self.model.layers:
             layer.diagnostics_this_step = diag
+            layer.limit_gradients = log_step < Config.EXTENDED_GRADIENTS_FROM_STEP
             # The key of the auxiliary decoder rows' random stream: the step, and the microbatch
             # inside it (the step is the same for every microbatch of an accumulation cycle).
             layer.aux_step = log_step

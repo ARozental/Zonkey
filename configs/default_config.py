@@ -51,6 +51,9 @@ class Config:
     RESUME_WARMUP_STEPS = 500    # short re-warmup after any resume (restored optimizer state can be stale)
     LR_DECAY_STEPS = 300000      # decay horizon in schedule steps; flat at MIN_LR_RATIO afterwards
     MIN_LR_RATIO = 0.1           # final LR = peak * MIN_LR_RATIO
+    # Optional second exponential segment after LR_DECAY_STEPS. Its end_ratio is relative
+    # to the original peak, and remains in effect after end_step, including on resume.
+    LR_EXPONENTIAL_TAIL = None   # e.g. {"end_step": 220000, "end_ratio": 0.01}
     LR_SCHEDULE_OFFSET = 0       # set only to override the automatic weights-only resume offset
     DROPOUT = 0.0
     MAX_SEQ_LENGTHS = [16,32]
@@ -513,6 +516,14 @@ class Config:
     # [20000, 20000, 0]: a new level 2 learns on finished levels 0 and 1 first (they stay intact
     # and steps are cheap), then all levels train together. None: never frozen.
     FREEZE_LEVELS_UNTIL = None
+    # Absolute schedule step per level, null to skip, 0 to freeze from initialization.
+    # At level L, permanently fix the encoder (including the Splitter) and ALL levels
+    # below L. The decoder at L keeps learning. [220000, 250000, None] first fixes the
+    # byte embedding and L0 encoder, then also the L0 decoder and L1 encoder.
+    FREEZE_ENCODER_FROM = None
+    # Before this step use one-level gradients and detach the first denoising estimate.
+    # Starting at this step use ONE_LEVEL_GRADIENTS and DIRTY_BACKPROP_THROUGH_ESTIMATE.
+    EXTENDED_GRADIENTS_FROM_STEP = 0
     # A level's losses update that level and the one below it, never lower ones: level 2's losses
     # reach level 1's weights but not level 0's (level 0's input, the character embedding, is part
     # of level 0). A level that has a level below and one above computes the codes it passes up a

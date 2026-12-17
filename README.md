@@ -194,6 +194,30 @@ python scripts/train.py --param_file configs/overhaul_l3_stacked_ar.json
 [configs/default_config.py](configs/default_config.py) documents every switch, and the JSON file
 overrides it.
 
+**Arm C (three levels, eight GPUs).** Start from scratch with
+
+```bash
+python scripts/train.py --param_file configs/l3_stacked_noar_gen_8gpu_arm_c.json
+```
+
+For the comparison from step 220,000, add `--resume` with the original checkpoint path.
+Use a separate run directory. The cloud restart script selects the newest checkpoint
+across its checkpoint root, which may belong to another arm.
+
+- The initial exponential decay reaches 10% of peak at 200k. A second exponential
+  segment reaches 1% at 220k (Muon 1.5e-5, Adam 1e-6) and then stays flat. A resume
+  warms up for 500 updates. An uninterrupted run crosses 220k without restarting.
+- Until 220k, losses reach one level down and the first denoising estimate is detached.
+  From 220k, gradients reach all trainable levels and both denoising passes.
+- `FREEZE_ENCODER_FROM` uses absolute optimizer steps. The Arm C value
+  `[220000, null, null]` fixes the byte embeddings, L0 Splitter and L0 compressor.
+  L0 still learns to decode, and the Splitter still samples boundaries. The frozen
+  weights stay at their online values in both evaluation averages.
+- For example, `[220000, 250000, null]` would also freeze all of L0 and the L1
+  encoder at 250k, leaving the L1 decoder and all of L2 trainable. Fully frozen
+  levels stop contributing their own losses, so compare the remaining per-level
+  losses across those transitions.
+
 **Several GPUs.** `--num_gpus N` starts one process per GPU; the batch size and the window caps
 are then per GPU. Gradients are averaged with one all-reduce per step instead of torch's
 `DistributedDataParallel`, which cannot run the per-layer gradient checkpointing this model uses.

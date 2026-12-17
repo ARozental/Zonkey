@@ -357,6 +357,7 @@ class ZonkeyLayer(nn.Module):
         self.diagnostics_this_step = False
         # A frozen level only encodes (no losses, no gradient); see forward.
         self.frozen = False
+        self.limit_gradients = False  # PlZonkey sets this before EXTENDED_GRADIENTS_FROM_STEP
         # The auxiliary decoder rows (Config.AUX_DECODE_SHARE): this forward's windows as a place to
         # make local edits (_build_edit_bank), and what their random stream is keyed by: the step
         # and the microbatch inside it (PlZonkey.training_step sets both before every forward; a
@@ -667,7 +668,7 @@ class ZonkeyLayer(nn.Module):
     @torch._dynamo.disable(recursive=False)
     def _dirty_estimate(self, clean_compressed, t_mid):
         """The first denoising pass and its feedback to the second pass."""
-        through = torch.is_grad_enabled() and Config.DIRTY_BACKPROP_THROUGH_ESTIMATE
+        through = torch.is_grad_enabled() and Config.DIRTY_BACKPROP_THROUGH_ESTIMATE and not self.limit_gradients
         with torch.set_grad_enabled(through):
             mid, _, real = self.denoise_and_reconstruct(clean_compressed.detach(), noise_level=t_mid)
             if not through:
@@ -3772,31 +3773,7 @@ class ZonkeyLayer(nn.Module):
         self._pending_clean_for_queue = clean_compressed.detach()
         self._pending_ids_for_queue = window_ids.detach() if window_ids is not None else None
 
-        # Create fake negatives for the level above: shuffle input vectors across
-        # sequences at each position, then compress to get chimeric compressed vectors.
-        # E.g. at level 0 this shuffles chars to make fake words for level 1. The top level
-        # has no level above to use them, so it skips this.
-        num_fake = Config.NUM_FAKE_NEGATIVES[self.level]
-        batch_size_c = input_sequence.shape[0]
-        if num_fake > 0 and batch_size_c > 1 and self.level < Config.AGENT_LEVELS - 1:
-            num_fake = min(num_fake, batch_size_c)
-            seq_len_c = input_sequence.shape[1]
-            device = input_sequence.device
-            pos_range = torch.arange(seq_len_c, device=device)
-            perm = torch.stack([torch.randperm(batch_size_c, device=device)[:num_fake] for _ in range(seq_len_c)], dim=1)
-            pos_expanded = pos_range.unsqueeze(0).expand(num_fake, -1)
-            chimeric_input = input_sequence[perm, pos_expanded]
-            with torch.no_grad():
-                # The fake word's extent, like every real window's, from the Splitter. (Until
-                # 2026-12-03 it came from the decoding module's boundary head, which is trained on
-                # the Denoiser's output, not on input vectors.)
-                chimeric_bos_probs, _ = self.segment_splitter.bos_probabilities(
-                    chimeric_input, torch.ones(num_fake, seq_len_c, device=device, dtype=chimeric_input.dtype))
-                chimeric_is_real = self.bos_probs_to_inferred_real_position(chimeric_bos_probs)
-                chimeric_compressed = self.compress(chimeric_input, chimeric_is_real)
-                fake_negatives_for_upper = chimeric_compressed.view(num_fake, -1).detach()
-        else:
-            fake_negatives_for_upper = None
+        fake_negatives_for_upper = self._chimeric_negatives(input_sequence)
 
         # Combine and rename losses. The "fm_*" terms (the flow-matching denoiser
         # pass) reuse the old DIRTY_* config weights so existing config files keep
@@ -4002,15 +3979,17 @@ class ZonkeyLayer(nn.Module):
         )
 
         if self.frozen:
-            # Frozen level (trained before, e.g. under a new top level): only its codes are needed.
+            # Its parent still receives the same kinds of negatives as during joint training.
             with torch.no_grad():
-                compressed = self.compress(self.norm_tokens(all_sentence_vectors), is_real_inferred)
+                normalized = self.norm_tokens(all_sentence_vectors)
+                compressed = self.compress(normalized, is_real_inferred)
+                negatives = self._chimeric_negatives(normalized)
             self._pending_clean_for_queue = compressed.detach()
             self._pending_ids_for_queue = window_ids.detach()
             packed, is_real, span_out, id_out = self._pack_for_next_level(
                 compressed, num_sentences_per_doc, span_a, span_b, window_ids,
                 window_share=all_p_exist_share, owned_tokens=(all_owned_end - all_bos_starts))
-            return None, is_real_inferred, packed, {}, None, is_real, None, span_out, id_out
+            return None, is_real_inferred, packed, {}, None, is_real, negatives, span_out, id_out
         # Config.ONE_LEVEL_GRADIENTS: the existence of the codes passed up, from the BOS classifier
         # run again on a detached copy of the input (training_forward compresses with it), so the
         # level above trains this level's splitter and compressor but nothing below them.
@@ -4019,7 +3998,7 @@ class ZonkeyLayer(nn.Module):
         # losses and not for others on the same graph): https://github.com/pytorch/pytorch/issues/175165
         # So the cost is one more Compressor pass and one more classifier pass at this level.
         upward_is_real = None
-        if (bool(getattr(Config, "ONE_LEVEL_GRADIENTS", True)) and 0 < self.level < Config.AGENT_LEVELS - 1
+        if ((self.limit_gradients or Config.ONE_LEVEL_GRADIENTS) and 0 < self.level < Config.AGENT_LEVELS - 1
                 and not mlm_only and input_sequence.requires_grad and torch.is_grad_enabled()):
             bos_up, _ = self.segment_splitter.bos_probabilities(input_sequence.detach(), is_real_doc_position_boolean)
             upward_is_real = self.bos_probs_to_inferred_real_position(
@@ -4140,6 +4119,32 @@ class ZonkeyLayer(nn.Module):
             window_share=all_p_exist_share, owned_tokens=(all_owned_end - all_bos_starts))
         # span_out / id_out are the next level's child_spans / child_ids.
         return denoised, is_real_inferred, compressed, losses, stitched_docs, is_real, fake_negatives_for_upper, span_out, id_out
+
+    def _chimeric_negatives(self, input_sequence):
+        # Create fake negatives for the level above: shuffle input vectors across
+        # sequences at each position, then compress to get chimeric compressed vectors.
+        # E.g. at level 0 this shuffles chars to make fake words for level 1. The top level
+        # has no level above to use them, so it skips this.
+        num_fake = Config.NUM_FAKE_NEGATIVES[self.level]
+        batch_size_c = input_sequence.shape[0]
+        if num_fake > 0 and batch_size_c > 1 and self.level < Config.AGENT_LEVELS - 1:
+            num_fake = min(num_fake, batch_size_c)
+            seq_len_c = input_sequence.shape[1]
+            device = input_sequence.device
+            pos_range = torch.arange(seq_len_c, device=device)
+            perm = torch.stack([torch.randperm(batch_size_c, device=device)[:num_fake] for _ in range(seq_len_c)], dim=1)
+            pos_expanded = pos_range.unsqueeze(0).expand(num_fake, -1)
+            chimeric_input = input_sequence[perm, pos_expanded]
+            with torch.no_grad():
+                # The fake word's extent, like every real window's, from the Splitter. (Until
+                # 2026-12-03 it came from the decoding module's boundary head, which is trained on
+                # the Denoiser's output, not on input vectors.)
+                chimeric_bos_probs, _ = self.segment_splitter.bos_probabilities(
+                    chimeric_input, torch.ones(num_fake, seq_len_c, device=device, dtype=chimeric_input.dtype))
+                chimeric_is_real = self.bos_probs_to_inferred_real_position(chimeric_bos_probs)
+                chimeric_compressed = self.compress(chimeric_input, chimeric_is_real)
+                return chimeric_compressed.view(num_fake, -1).detach()
+        return None
 
     def _pack_for_next_level(self, compressed, num_sentences_per_doc, span_a, span_b, window_ids,
                              window_share=None, owned_tokens=None):

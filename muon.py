@@ -428,8 +428,9 @@ class SingleDeviceMuonWithAuxAdam(torch.optim.Optimizer):
         for group in self.param_groups:
             if group["use_muon"]:
                 for p in group["params"]:
+                    if not p.requires_grad:
+                        continue  # frozen weights must skip momentum and decay, as in the fast optimizer
                     if p.grad is None:
-                        # continue
                         p.grad = torch.zeros_like(p)  # Force synchronization
                     state = self.state[p]
                     if len(state) == 0:
@@ -445,8 +446,9 @@ class SingleDeviceMuonWithAuxAdam(torch.optim.Optimizer):
                     p.add_(update.reshape(p.shape), alpha=-group["lr"])
             else:
                 for p in group["params"]:
+                    if not p.requires_grad:
+                        continue  # frozen weights must skip momentum and decay, as in the fast optimizer
                     if p.grad is None:
-                        # continue
                         p.grad = torch.zeros_like(p)  # Force synchronization
                     state = self.state[p]
                     if len(state) == 0:

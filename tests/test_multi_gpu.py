@@ -63,6 +63,7 @@ def _average_worker(rank, tmp):
 
     class Holder:
         _world = staticmethod(PlZonkey._world)
+        _select_ema_buffer = PlZonkey._select_ema_buffer
         model = torch.nn.Linear(3, 2)
     h = Holder()
     h.model.weight.grad = torch.full((2, 3), float(rank + 1))          # 1 on rank 0, 2 on rank 1
