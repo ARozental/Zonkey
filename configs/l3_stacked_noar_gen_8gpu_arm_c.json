@@ -72,8 +72,8 @@
     "LR_DECAY_STEPS": 200000,
     "MIN_LR_RATIO": 0.1,
     "LR_EXPONENTIAL_TAIL": {
-        "end_step": 225000,
-        "end_ratio": 0.0025
+        "end_step": 220000,
+        "end_ratio": 0.01
     },
     "FREEZE_ENCODER_FROM": [
         220000,

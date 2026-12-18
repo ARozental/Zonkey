@@ -205,8 +205,8 @@ Use a separate run directory. The cloud restart script selects the newest checkp
 across its checkpoint root, which may belong to another arm.
 
 - The initial exponential decay reaches 10% of peak at 200k. A second exponential
-  segment reaches 0.25% at 225k (Muon 3.75e-6, Adam 2.5e-7) and then stays flat. A resume
-  warms up for 500 updates. An uninterrupted run crosses 220k and 225k without restarting.
+  segment reaches 1% at 220k (Muon 1.5e-5, Adam 1e-6) and then stays flat. A resume
+  warms up for 500 updates. An uninterrupted run crosses 220k without restarting.
 - Until 220k, losses reach one level down and the first denoising estimate is detached.
   From 220k, gradients reach all trainable levels and both denoising passes.
 - `FREEZE_ENCODER_FROM` uses absolute optimizer steps. The Arm C value
