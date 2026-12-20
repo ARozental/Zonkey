@@ -3,252 +3,232 @@
 [![arXiv](https://img.shields.io/badge/arXiv-2601.21768-b31b1b.svg)](https://arxiv.org/abs/2601.21768)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**A hierarchical language model with the tokenizer inside the network.**
+**A hierarchical diffusion language model that learns its own units from UTF-8 bytes.**
 
-Zonkey is trained from raw characters. Each level cuts its input into units, compresses every unit
-into one vector, its *code*, and unfolds a code back into the whole unit in a single parallel step.
-The codes of one level are the tokens of the next, so characters become word-like units and those
-become longer ones. Text is generated in the space of codes: by flow matching on a sphere and, in
-the version that is training now, by [autoregression over the codes](#autoregression-over-codes).
+Zonkey starts from an unusual idea. **A unit of text has a beginning but no hard end.**
+Each byte that follows comes with a probability that it still belongs to the unit.
+We call that probability its *existence*.
 
-Paper: [Zonkey: A Hierarchical Diffusion Language Model with Differentiable Tokenization and
-Probabilistic Attention](https://arxiv.org/abs/2601.21768). The arXiv text describes an earlier
-version of the model. A revision is in preparation, and this page follows the current code.
+A single vector can then describe both what a unit says and how far it reaches.
+Zonkey can sample one such vector from noise and unfold it into a variable amount
+of text, without choosing a byte count in advance.
 
-[The model](#a-unit-has-no-hard-end) ·
-[Three ideas](#three-ideas) ·
-[Results so far](#what-a-small-model-learns) ·
-[Autoregression over codes](#autoregression-over-codes) ·
-[Running it](#running-it)
+[How it works](#how-it-works) · [The current model](#the-current-model) ·
+[Training](#training) · [Evaluation](#evaluation) ·
+[Paper](https://arxiv.org/abs/2601.21768)
 
-![One level of Zonkey in four steps: the Splitter gives every token a boundary probability, the Compressor writes one code per window, the decoding module turns a code back into its window, and the Stitcher merges the overlapping windows. Codes live on a unit sphere and become the tokens of the next level.](figures/zonkey_level.png)
+![A code at the center unfolds into phrase codes, word-like codes and finally the bytes of a sentence. Overlapping windows fade at their right edges.](figures/zonkey_decoding.png)
 
-*One level, drawn at the character level. (1) The Splitter gives every token a boundary
-probability. Windows start at boundaries sampled from it, and the same probabilities give every
-position of a window its existence. (2) The Compressor writes the code of a window, a single point
-on a unit sphere and a token of the next level. (3) The decoding module turns a code, possibly
-noised, back into its window. (4) The Stitcher merges the overlapping windows. Blue: training
-signals. Green: the context guess, used as a hard negative. The boundary probabilities are
-illustrative; a trained Splitter is far more confident.*
+*Read from the center out. The sentence illustrates how a hierarchy unfolds. During
+reconstruction, a learned Stitcher joins the overlapping windows. During generation,
+the current model aligns them using their overlap and predicted existence.*
 
-## A unit has no hard end
+## How it works
 
-Most language models read text through a tokenizer that is fixed before training. Recent models
-learn the segmentation, but they are autoregressive and can write only one character or token at a
-time. Their segmentation groups text that is already there, and none of their vectors can produce
-a stretch of text by itself. Zonkey asks exactly that of its codes. A code is the only path from a
-unit to its reconstruction, so a code can be produced first and unfolded afterwards: into a word
-in one parallel step, and a higher code into a phrase of such words. Such a vector must hold
-everything needed to write its unit, and it must say how far the unit reaches.
+### A word can carry a little of the next word
 
-The answer is a different model of what a unit of text is. A unit begins at some position and
-contains *every* token from there on, each paired with the probability that no newer unit has
-begun in between, its **existence**. Existence is one at the start of the unit and can only fall.
-A boundary discounts what comes after it and cuts nothing off, so units overlap: a word is
-followed, at a discount, by the words after it. There is no length head and no end token. How far
-a unit reaches is carried by the same per-position probabilities that start the next one.
+Consider `a zebra runs`. Suppose a unit starts at `z` and the model puts a 99% chance
+of a new start at the space after `zebra`. If the intervening starts have negligible
+probability, the space still belongs to the `zebra` window with about 1% probability.
+The next window can give that same space nearly its full weight.
 
-## Three ideas
+More generally, if the Splitter assigns start probability $p_j$ at position $j$,
+the existence of position $i$ in a unit starting at $s$ is
 
-**1. Probabilistic Attention, and no gradient through the cut.** Where a unit starts is a discrete
-choice, and no gradient passes through a discrete choice. Zonkey does not try to pass one. Unit
-starts are sampled from the boundary probabilities, and the sample only decides which units are
-computed. The probabilities receive their gradient by another route: as existence they enter
-attention as a bias and weight the losses, both continuously, so the model's ordinary losses train
-the tokenizer. The choice is neither relaxed nor differentiated through, and no policy gradient is
-estimated.
+$$
+e_{s,i} = \prod_{j=s+1}^{i}(1-p_j), \qquad e_{s,s}=1.
+$$
 
-**2. The code must beat the context.** Above the characters a token is a vector, not an entry in a
-vocabulary, so a reconstructed token can only be scored against wrong candidates, and random ones
-are far too easy: in hundreds of dimensions they are nearly orthogonal to everything. Zonkey adds
-the hardest negative it has, the model's own guess of the token from its context, made by the same
-network as a masked language model, without the code. Because units overlap, the codes around a
-masked unit hold most of it, and the guess is a near miss: hard, because it is close, and not
-false, because it is not the target. Every batch contains negatives that are hard but learnable,
-at every level, without any curation.
+In practice, Zonkey evaluates a finite window and clips probabilities away from zero
+and one for numerical stability. During training it samples
+discrete starts to choose the windows. Inside each window, **Probabilistic Attention**
+uses existence to bias how much the tokens can attend to each other. Overlapping
+windows share the reconstruction loss for each position. These continuous paths let
+the quality of the reconstruction teach the Splitter where to start a unit, even
+though gradients do not pass through the sampled starts.
 
-![Three kinds of negative for reconstructing one child from its parent's code: random negatives are too easy, a context guess over hard units is either false or easy, and a context guess over soft units is hard but learnable.](figures/zonkey_hard_negatives.png)
+![Decoded windows from four Wikipedia articles, aligned to the source text. Bars show the predicted existence of each position.](figures/zonkey_real_units.png)
 
-*Three kinds of negative for reconstructing one child from its parent's code. (a) Random children
-of the batch are far from any prediction. (b) If units were hard and disjoint, a guess from the
-context would either sit on the target, where no code can win, or name another word, far away.
-(c) With soft boundaries a code also depends on what follows its unit, so the guess comes close to
-the target but not onto it, and the code, which has seen the text itself, can do better. (c) is
-measured in a trained model; (b) is an argument and has not been tested.*
+*An earlier character-level model decoding its own units. The dotted line marks the
+next start. Look at the first example, where the window for “Melaleuca” also tries
+to spell the beginning of “pearsonii”. Red letters are reconstruction errors.*
 
-**3. Generation through the codec.** Codes are generated in their own space. A level learns to
-produce its codes from noise by flow matching on the sphere, and its denoiser is the codec itself:
-a noisy code is unfolded into a unit and compressed again. Generation needs no network of its own,
-and every estimate of a code is the code of a decoded unit. The top level samples one code, and
-every level below unfolds its codes in parallel.
+### The same idea works one level up
 
-![Zonkey decoding: one code sampled on a sphere unfolds outward into phrase codes, overlapping phrase windows, stitched word codes, overlapping word windows and the stitched text, with learned soft boundaries and no end token](figures/zonkey_decoding.png)
+The Compressor maps a window to a point on a sphere. That point is one input to
+the next level, which learns its own starts and compresses groups of those inputs.
+The decoder predicts the contents and existence of the positions in a window in
+parallel. Repeating the process gives three scales of text in the current model.
 
-*Decoding unfolds outward from a single code sampled on a sphere. At every level the windows
-overlap and fade instead of ending, and the Stitcher merges them into the level below. Schematic:
-the boundary probabilities and the level-1 split are illustrative.*
+| Level | Input to a window | Window capacity | Dimensions of one code |
+|---|---|---:|---:|
+| L0 | UTF-8 bytes | 27 bytes | 512 |
+| L1 | L0 codes | 16 children | 1,024 |
+| L2 | L1 codes | 16 children | 2,048 |
 
-## What a small model learns
+The capacities bound computation. A window can represent a much shorter unit.
+The model learns where to split without a supplied word vocabulary or boundary labels.
 
-First observations, from small models that were each trained once on a single RTX 5090 with an
-earlier configuration of this code: unless noted, a three-level model of 120M parameters, measured
-on held-out Wikipedia text. Nothing has been ablated yet, so they show each mechanism at work, not
-that the model needs it. Measurements of the run that is training now will replace them.
+At L1 and L2 the decoder has to recover continuous child vectors. Random alternatives
+can be easy to distinguish. To make a harder comparison, Zonkey hides a child
+and asks the same network to guess it from its neighbors, without seeing the
+parent code. The reconstruction has to beat that guess. Other alternatives include
+nearby real codes, edited units and mixtures assembled from several examples.
 
-**Word-like units, without supervision.** Nothing tells the model what a word is. The first level
-learns to cut at spaces within the first 25,000 steps, and at the end of training four boundaries
-of five stand at word edges.
+<details>
+<summary>Why use a guess from context?</summary>
 
-![The first three character-level windows of four Wikipedia articles, each decoded from its code and drawn at its true offset in the text, with the existence of every decoded position as a bar.](figures/zonkey_real_units.png)
+![A geometry sketch comparing random negatives and masked context guesses under hard and soft boundaries.](figures/zonkey_hard_negatives.png)
 
-*Real units: the first three character-level windows of four training articles (those of the run's
-last sample prints; none was chosen), decoded and drawn at their true offsets. The bars are the
-existence the decoding module gives each position, and the dotted line is where the next window
-starts. Red characters are wrong; pale ones are positions the module says do not exist. Windows
-start at word edges or inside long words, and they go on to spell what follows, beyond the unit
-they own.*
+Two occurrences of the same word can encode different continuations. The context
+guess can therefore get the spelling right and still miss the target vector.
+The diagram illustrates the motivation. It does not guarantee that every guess
+is a useful negative.
 
-**The context guess is hard and almost never false.** In the trained model the guess is the
-nearest negative in 86% of the slots, and it is almost never as close to the target as the
-prediction.
+</details>
 
-**Phrases from noise.** In a two-level model, one code sampled from noise unfolds into a short
-phrase. One code gives one unit, so longer text needs a model of the *sequence* of codes, which is
-what the next section adds.
+### Generation through the codec
 
-## Autoregression over codes
+Start with a random point on the top-level sphere. At each denoising step, the
+decoder proposes a sequence of child codes and their existence probabilities.
+The Compressor maps that proposal back to the sphere. This estimate guides the
+next step and also serves as input to the next prediction. Flow matching trains
+the direction of movement on the sphere.
 
-*In the version that is training now.*
+As the noise falls, L1 helps refine the proposed children **inside** the L2 loop.
+The parent then recompresses the refined children together. At the end, the lower
+levels unfold the resulting codes into bytes. The positions within a window are
+decoded in parallel, while sampling the code itself takes multiple steps.
 
-A code sampled from noise gives one unit. The current code also models the sequence of codes, at
-every level above the characters. The level's Denoiser, with the same weights under a causal mask,
-reads the codes of a document from left to right and predicts each one from those before it. A
-prediction is a single vector, and the levels below unfold it in parallel into text of whatever
-length its unit has: a word-like unit at the first level, a group of them at the next. Generation
-advances by one unit per step, and within a unit all characters are written at once.
+One unconditional draw generates one unit. The model can still produce misspelled
+words and lose coherence across neighboring phrases. The current task is local
+generation and reconstruction. Long-form continuation remains an open problem.
 
-A prediction is scored twice: in code space, against the true next code among other real codes,
-and through the decoding module, where the level below unfolds a sample of the predictions and
-what comes out is scored. During generation each predicted code is unfolded, compressed again and
-fed back, so the model continues from the code of what it actually wrote.
+## The current model
 
-**Where this sits.**
+The reference configuration on `main` is
+[Arm C, three levels on eight GPUs](configs/l3_stacked_noar_gen_8gpu_arm_c.json).
+It has **249.2 million parameters**. It uses a parallel draft and spherical flow
+matching. Both autoregressive loss weights are zero at every level.
 
-| | units | predicts | one step writes | trained |
-|:--|:--|:--|:--|:--|
-| [Large Concept Models](https://arxiv.org/abs/2412.08821) | sentences, from a splitter | the next sentence vector | a sentence | encoder pretrained and frozen |
-| [CALM](https://arxiv.org/abs/2510.27688) | K tokens, K constant | the next vector | K tokens | autoencoder first, then the predictor |
-| [H-Net](https://arxiv.org/abs/2507.07955), [Dynamic Large Concept Models](https://arxiv.org/abs/2512.24617) | learned, variable length | the next byte or token | one byte or token | end to end |
-| **Zonkey** | learned, variable length | the next code | a whole unit, in parallel | end to end |
+| Setting | Arm C |
+|---|---|
+| Data | English Wikipedia, `20231101.en`, first 95% of articles for training |
+| Batch | 8 GPUs × 16 documents × up to 2,048 bytes per document |
+| Schedule | 300,000 optimizer updates, with a 1,500-update warmup |
+| Learning rates | Muon starts from a base of 0.0015 and Adam from 0.0001. Exponential decay reaches 10% of base at 200k and 1% at 220k, then stays flat. |
+| At 220k | Freeze byte embeddings, L0 Splitter and L0 Compressor. Keep the L0 decoder trainable. |
+| Gradient paths | Until 220k, losses reach one level down and the first denoising estimate is detached. At 220k, gradients can reach all trainable levels and both denoising passes. |
+| Evaluation weights | Exponential moving averages with decay 0.995 and 0.999 |
+| Sampling | 30 steps for an L0 draw, 150 for L1, 50 for L2. At L2 noise levels up to 0.7, refine L1 children with four inner steps. |
 
-Models that predict the next vector of a span of text take it from an autoencoder trained in a
-separate stage, over spans fixed in advance. Models that learn the segmentation end to end run an
-autoregressive network over the resulting chunks, but they can write only one byte or token at a
-time: a chunk vector there is a hidden state, not a code that stands for its text, and no text can
-be produced from it alone. In Zonkey the predicted vector is a code in the strict sense, the only
-path to its unit's text, and nothing around it is fixed. The boundaries that decide what a code
-covers, the Compressor that writes the codes, the module that unfolds them and the predictor are
-trained jointly from characters, and the gradient of the next-code losses reaches each of them. We
-are not aware of an earlier model that predicts continuous codes of learned, variable-length units
-with all of this trained end to end.
+Freezing the L0 Splitter fixes its weights. It still samples starts during training.
+The [schedule tests](tests/test_arm_c.py) cover both an uninterrupted run and
+resuming across this transition.
 
-**Status.** Implemented and tested (`ZonkeyLayer.ar_generate` in
-[models/zonkey_layer.py](models/zonkey_layer.py), [tests/test_ar.py](tests/test_ar.py)), and the
-first long run with it is in progress. Generation from the predictor is deterministic so far.
-Measurements will be added here as the run trains.
+**Which version does the paper describe?** The [arXiv paper](https://arxiv.org/abs/2601.21768)
+describes an earlier model. Its [one-level diagram](figures/zonkey_level.png)
+shows the earlier causal draft. The implementation still supports
+[autoregression over codes](tests/test_ar.py) as a separate experiment.
+The eight-GPU checkpoint was continued through several revisions of the losses
+and learning rates. Starting from scratch with the configuration above runs the
+current recipe and does not replay those earlier revisions.
 
-## Running it
+## Training
+
+Use a Linux environment with a CUDA-enabled PyTorch build compatible with your GPUs.
+The [dependency pins](requirements.txt) describe a reference environment. The
+eight-GPU continuation at step 275,000 used PyTorch 2.14.1 with CUDA 13.2 and
+PyTorch Lightning 2.6.6.
 
 ```bash
 git clone https://github.com/ARozental/Zonkey.git
 cd Zonkey
-pip install -r requirements.txt        # Python 3.11 or newer
-```
-
-**Data.** English Wikipedia (`wikimedia/wikipedia`, `20231101.en`), downloaded once into the
-Hugging Face cache: about 11 GB of download and 19 GB prepared. Training then reads it offline.
-It uses the first 2,048 characters of each article of the first 95% (6.1M articles) and holds out
-the last 5%. Text is read as characters, with an alphabet of 256 symbols.
-
-```bash
+python -m pip install -r requirements.txt
 python -c "from datasets import load_dataset; load_dataset('wikimedia/wikipedia', '20231101.en')"
 ```
 
-**Training.** The configuration that is training now:
+The dataset takes about 19 GB in the Hugging Face cache. Each input begins at the
+start of an article. The data loader reserves byte IDs 0 and 1 for padding and
+the document end marker. The model learns the extent of each unit separately.
+
+### Start an eight-GPU run
 
 ```bash
-python scripts/train.py --param_file configs/overhaul_l3_stacked_ar.json
+CONFIG=configs/l3_stacked_noar_gen_8gpu_arm_c.json
+python scripts/train.py --param_file "$CONFIG"
 ```
 
-- Three levels with token widths 128, 512 and 1024 (185M parameters), with next-code prediction at
-  the two upper levels. All levels train jointly from scratch.
-- Sized for one 32 GB GPU: 30 documents per step, about 30 GB at the peak and about 1,050 steps
-  per hour on an RTX 5090. Add `--calibrate` to run the worst-case batch first and stop if it does
-  not fit.
-- A checkpoint is written to `checkpoints/<run>/` every 10,000 steps; continue from one with
-  `--resume <file>`. Curves go to `tensorboard_logs/<run>/`, and a TensorBoard server is started
-  on port 6006 (`ZONKEY_NO_TB_SERVER=1` turns that off).
-- Every 5,000 steps the trainer prints samples: text decoded from the codes of each level, text
-  generated from noise at each level, and continuations written by the next-code predictor.
+The trainer starts one process per GPU. The batch and window limits apply **per GPU**.
+Changing `--num_gpus` changes the global batch. To check memory on different hardware,
+see [the calibration script](scripts/calibrate_gpu.py). Set `ZONKEY_DATA_SEED` before
+a fresh run to specify the article order.
 
-[configs/default_config.py](configs/default_config.py) documents every switch, and the JSON file
-overrides it.
+| Output | Default location | Frequency |
+|---|---|---|
+| Numbered checkpoints | `checkpoints/<run>/epoch=…-step=….ckpt` | Every 5,000 updates |
+| Recovery checkpoint | `checkpoints/<run>/latest.ckpt` | Every 1,000 updates |
+| Samples and reconstructions | Training log and TensorBoard | Every 2,500 updates |
+| Training metrics | `tensorboard_logs/<run>/` | Throughout training |
 
-**Arm C (three levels, eight GPUs).** Start from scratch with
+Set `ZONKEY_NO_TB_SERVER=1` to keep event logging without starting the TensorBoard
+server. Use separate `ZONKEY_CKPT_DIR` and `ZONKEY_TB_DIR` roots for concurrent runs.
+
+### Resume an interrupted run
+
+Use the same model configuration and a full checkpoint. Set `CKPT` to the actual
+checkpoint path and retain the recorded data order.
 
 ```bash
-python scripts/train.py --param_file configs/l3_stacked_noar_gen_8gpu_arm_c.json
+CONFIG=configs/l3_stacked_noar_gen_8gpu_arm_c.json
+CKPT="checkpoints/<run>/latest.ckpt"
+python scripts/train.py --param_file "$CONFIG" --resume "$CKPT"
 ```
 
-For the comparison from step 220,000, add `--resume` with the original checkpoint path.
-Use a separate run directory. The cloud restart script selects the newest checkpoint
-across its checkpoint root, which may belong to another arm.
+A compatible native resume restores the optimizer and moving averages and applies
+a 500-update warmup. Check the startup log for the restored step and data cursor.
+The [cloud restart helper](scripts/cloud/run_forever.sh) searches the entire
+checkpoint root for the newest file. Give it a dedicated root for each experiment.
 
-- The initial exponential decay reaches 10% of peak at 200k. A second exponential
-  segment reaches 1% at 220k (Muon 1.5e-5, Adam 1e-6) and then stays flat. A resume
-  warms up for 500 updates. An uninterrupted run crosses 220k without restarting.
-- Until 220k, losses reach one level down and the first denoising estimate is detached.
-  From 220k, gradients reach all trainable levels and both denoising passes.
-- `FREEZE_ENCODER_FROM` uses absolute optimizer steps. The Arm C value
-  `[220000, null, null]` fixes the byte embeddings, L0 Splitter and L0 compressor.
-  L0 still learns to decode, and the Splitter still samples boundaries. The frozen
-  weights stay at their online values in both evaluation averages.
-- For example, `[220000, 250000, null]` would also freeze all of L0 and the L1
-  encoder at 250k, leaving the L1 decoder and all of L2 trainable. Fully frozen
-  levels stop contributing their own losses, so compare the remaining per-level
-  losses across those transitions.
+## Evaluation
 
-**Several GPUs.** `--num_gpus N` starts one process per GPU; the batch size and the window caps
-are then per GPU. Gradients are averaged with one all-reduce per step instead of torch's
-`DistributedDataParallel`, which cannot run the per-layer gradient checkpointing this model uses.
-Tested with two CPU processes ([tests/test_multi_gpu.py](tests/test_multi_gpu.py)), not yet on a
-multi-GPU machine. `scripts/calibrate_gpu.py` measures memory and step time per batch size on a new
-kind of GPU, and `scripts/cloud/run_forever.sh` restarts an interrupted run from its newest
-checkpoint.
-
-**Tests.** CPU only, a few minutes:
+Use a CUDA device. Set `CKPT` and `CONFIG` as above, using the checkpoint you want
+to evaluate and the configuration that produced it. The default
+evaluation uses the primary moving average. Add `--ema_decay 0.999` to evaluate the
+second average if present, or `--no_ema` to evaluate the online weights.
 
 ```bash
-for t in tests/test_*.py; do python "$t" || break; done
+python scripts/evaluate.py "$CKPT" --param_file "$CONFIG" --n 128 --out evaluation.json
 ```
 
-`tests/test_multi_gpu.py` needs the dataset cache; the others need no data.
+The [evaluation script](utils/evaluation.py) reports generated examples, vocabulary
+hits, UTF-8 validity and length. Its L1 and L2 sweeps use 100 and 400 sampling
+steps, which differ from the training log's settings. The reconstruction check
+scores the first unit of held-out documents. Vocabulary hits measure familiar
+spellings and say little about whether a sentence makes sense.
 
-## Repository layout
+### Tests
 
+```bash
+python -m pip install pytest
+python -m pytest -q tests
 ```
-models/zonkey_layer.py        one level: codec, losses, sampler, next-code predictor
-models/zonkey.py              the stack of levels, the training loop, sample prints
-models/transformer.py         Transformer blocks and Probabilistic Attention
-splitter/segment_splitter.py  the Splitter: boundary probabilities, windows, existence
-splitter/stitcher.py          the Stitcher: merges overlapping decoded windows
-losses/reconstruction.py      reconstruction losses, for characters and for codes
-data/wiki_chars.py            Wikipedia as characters
-muon.py                       Muon and NorMuon for the weight matrices, Adam for the rest
-configs/                      default_config.py and the run configuration
-scripts/                      train.py, evaluate.py, calibrate_gpu.py, baselines, cloud/
-tests/                        CPU checks of each mechanism
-```
+
+The multi-process training tests use the Wikipedia cache. The tests can run on CPU.
+
+## Code map
+
+| File | What to look for |
+|---|---|
+| [`models/zonkey.py`](models/zonkey.py) | Stacked levels, optimization, freezing and moving averages |
+| [`models/zonkey_layer.py`](models/zonkey_layer.py) | Codec, losses, flow matching and child refinement |
+| [`models/transformer.py`](models/transformer.py) | Attention and Transformer blocks |
+| [`splitter/segment_splitter.py`](splitter/segment_splitter.py) | Start probabilities, window placement and shares |
+| [`splitter/stitcher.py`](splitter/stitcher.py) | Learned reconstruction of overlapping windows |
+| [`losses/reconstruction.py`](losses/reconstruction.py) | Reconstruction objectives for bytes and child codes |
+| [`models/edit_negatives.py`](models/edit_negatives.py) | Local edits used during training |
+| [`data/wiki_chars.py`](data/wiki_chars.py) | Byte encoding, shuffling and checkpoint data positions |
+| [`configs/default_config.py`](configs/default_config.py) | Configuration options and their defaults |
 
 ## Citation
 
