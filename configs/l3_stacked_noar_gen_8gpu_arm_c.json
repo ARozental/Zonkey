@@ -77,7 +77,7 @@
     },
     "FREEZE_ENCODER_FROM": [
         220000,
-        null,
+        285000,
         null
     ],
     "EXTENDED_GRADIENTS_FROM_STEP": 220000,

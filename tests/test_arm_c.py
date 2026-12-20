@@ -51,7 +51,7 @@ def test_arm_c_config_and_rates():
         "MUON_LR", "LEARNING_RATE", "WARMUP_STEPS", "RESUME_WARMUP_STEPS",
         "LR_EXPONENTIAL_TAIL", "EXTENDED_GRADIENTS_FROM_STEP", "FREEZE_ENCODER_FROM",
     }
-    assert Config.FREEZE_ENCODER_FROM == [220000, None, None]
+    assert Config.FREEZE_ENCODER_FROM == [220000, 285000, None]
     assert Config.EXTENDED_GRADIENTS_FROM_STEP == 220000
     assert not Config.ONE_LEVEL_GRADIENTS and Config.DIRTY_BACKPROP_THROUGH_ESTIMATE
     pl = PlZonkey()
