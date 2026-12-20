@@ -73,7 +73,7 @@
     "MIN_LR_RATIO": 0.1,
     "LR_EXPONENTIAL_TAIL": {
         "end_step": 220000,
-        "end_ratio": 0.02
+        "end_ratio": 0.01
     },
     "FREEZE_ENCODER_FROM": [
         220000,

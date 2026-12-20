@@ -57,7 +57,7 @@ def test_arm_c_config_and_rates():
     pl = PlZonkey()
     pl._trainer = SimpleNamespace(global_step=0, is_global_zero=True)
     for step, want in [(0, 1 / 1500), (100000, math.sqrt(.1)), (200000, .1),
-                       (210000, math.sqrt(.002)), (220000, .02), (275000, .02), (300000, .02)]:
+                       (210000, math.sqrt(.001)), (220000, .01), (275000, .01), (300000, .01)]:
         pl.trainer.global_step = step
         assert pl._lr_factor() == pytest.approx(want)
     # Both a native and a weights-only resume continue the absolute schedule.
@@ -67,8 +67,8 @@ def test_arm_c_config_and_rates():
             pl._run_start_step = start_step - offset
             for elapsed, scale in ((0, 1 / 500), (499, 1.), (1100, 1.)):
                 pl.trainer.global_step = pl._run_start_step + elapsed
-                assert Config.MUON_LR * pl._lr_factor() == pytest.approx(scale * 3.0e-5)
-                assert Config.LEARNING_RATE * pl._lr_factor() == pytest.approx(scale * 2.0e-6)
+                assert Config.MUON_LR * pl._lr_factor() == pytest.approx(scale * 1.5e-5)
+                assert Config.LEARNING_RATE * pl._lr_factor() == pytest.approx(scale * 1e-6)
 
 
 def test_cascade_is_absolute_and_preserves_intrinsic_freezes():
