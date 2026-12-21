@@ -50,6 +50,7 @@ def test_arm_c_config_and_rates():
     assert {k for k in c if a.get(k) != c[k]} == {
         "MUON_LR", "LEARNING_RATE", "WARMUP_STEPS", "RESUME_WARMUP_STEPS",
         "LR_EXPONENTIAL_TAIL", "EXTENDED_GRADIENTS_FROM_STEP", "FREEZE_ENCODER_FROM",
+        "MAX_STEPS",
     }
     assert Config.FREEZE_ENCODER_FROM == [220000, 285000, None]
     assert Config.EXTENDED_GRADIENTS_FROM_STEP == 220000
